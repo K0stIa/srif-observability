@@ -38,6 +38,7 @@ def main() -> int:
         links=dict(raw_cfg.get("links", {})),
         board_facts_path=Path(raw_cfg["board_facts_path"]) if raw_cfg.get("board_facts_path") else None,
         ecc_linkage_path=Path(raw_cfg["ecc_linkage_path"]) if raw_cfg.get("ecc_linkage_path") else None,
+        qa_trusted_pubkey=raw_cfg.get("qa_trusted_pubkey"),
     )
 
     publisher = SnapshotPublisher(args.publish_dir)

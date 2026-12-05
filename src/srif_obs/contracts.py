@@ -197,6 +197,16 @@ class LearningProposal:
 
 
 @dataclass(frozen=True)
+class SourceCoverage:
+    family: str
+    observed: int
+    handled: int
+    skipped: int
+    inaccessible: int
+    note: str | None = None
+
+
+@dataclass(frozen=True)
 class Snapshot:
     version: str
     id: str
@@ -212,6 +222,7 @@ class Snapshot:
     episodes: list[EvaluationEpisode]
     learning: list[LearningProposal]
     links: dict[str, str]
+    coverage: list[SourceCoverage] = field(default_factory=list)
     is_fixture: bool = False
 
     def to_dict(self) -> dict[str, Any]:

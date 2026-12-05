@@ -364,10 +364,12 @@ class TestCollectorNegativeControls(unittest.TestCase):
             self.assertEqual(snap.episodes[0].provenance, Provenance.CONFLICTING)
             self.assertIsNone(snap.episodes[0].verdict)
 
+            # QA job-real maps to MATH_PROOF with CONFLICTING provenance (fake evidence_sha256)
             math_assess = next(a for a in snap.assessments if a.lane == EvidenceLane.MATH_PROOF)
-            traj_assess = next(a for a in snap.assessments if a.lane == EvidenceLane.TRAJECTORY_QUALITY)
-            self.assertEqual(math_assess.provenance, Provenance.MISSING)
+            self.assertEqual(math_assess.provenance, Provenance.CONFLICTING)
             self.assertIsNone(math_assess.verdict)
+            # Without result_manifest.json, provenance.txt cannot populate trajectory lane -> MISSING
+            traj_assess = next(a for a in snap.assessments if a.lane == EvidenceLane.TRAJECTORY_QUALITY)
             self.assertEqual(traj_assess.provenance, Provenance.MISSING)
             self.assertIsNone(traj_assess.verdict)
 

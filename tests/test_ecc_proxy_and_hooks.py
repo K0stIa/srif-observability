@@ -357,17 +357,14 @@ class TestCollectorNegativeControls(unittest.TestCase):
             self.assertIsNone(snap.profile.allow_auto_on_production)
             self.assertIn("allow_auto_on_production", snap.profile.missing_reasons)
             self.assertEqual(snap.tasks, [])
-            self.assertEqual(len(snap.episodes), 1)
-            self.assertEqual(snap.episodes[0].episode_id, "ep-qa-manifest-job-real")
-            self.assertEqual(snap.episodes[0].execution, ExecutionStatus.UNKNOWN)
-            self.assertIsNone(snap.episodes[0].task_id)
-            self.assertEqual(snap.episodes[0].provenance, Provenance.CONFLICTING)
-            self.assertIsNone(snap.episodes[0].verdict)
-
-            # QA job-real maps to MATH_PROOF with CONFLICTING provenance (fake evidence_sha256)
-            math_assess = next(a for a in snap.assessments if a.lane == EvidenceLane.MATH_PROOF)
-            self.assertEqual(math_assess.provenance, Provenance.CONFLICTING)
-            self.assertIsNone(math_assess.verdict)
+            # Strict qa_archive rejects unverified/untrusted QA dirs without creating episodes
+            self.assertEqual(snap.episodes, [])
+            qa_src = next(s for s in snap.sources if s.namespace == "rc003_qa")
+            self.assertEqual(qa_src.health, SourceHealth.PARTIAL)
+            qa_cov = next(c for c in snap.coverage if c.family == "formal_qa")
+            self.assertEqual(qa_cov.observed, 2)
+            self.assertEqual(qa_cov.handled, 0)
+            self.assertEqual(qa_cov.skipped, 2)
             # Without result_manifest.json, provenance.txt cannot populate trajectory lane -> MISSING
             traj_assess = next(a for a in snap.assessments if a.lane == EvidenceLane.TRAJECTORY_QUALITY)
             self.assertEqual(traj_assess.provenance, Provenance.MISSING)
@@ -460,7 +457,25 @@ class TestCollectorNegativeControls(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            cfg = self._base_cfg(tmp)
+            base = self._base_cfg(tmp)
+            consume_stub = tmp / "consume.py"
+            consume_stub.write_text("# stub\n", encoding="utf-8")
+            cfg = CollectorConfig(
+                repo_root=base.repo_root,
+                srif_vio_checkout=base.srif_vio_checkout,
+                rc003_accept_dir=base.rc003_accept_dir,
+                qa_profile_path=base.qa_profile_path,
+                qa_admission_live_path=base.qa_admission_live_path,
+                qa_results_dir=base.qa_results_dir,
+                srif_fleet_dir=base.srif_fleet_dir,
+                lean_replay_dir=base.lean_replay_dir,
+                ecc_db_path=base.ecc_db_path,
+                nasiko_status_path=base.nasiko_status_path,
+                evidence_dir=base.evidence_dir,
+                links=base.links,
+                qa_consume_path=consume_stub,
+                qa_consume_git_blob="deadbeef",
+            )
 
             # (a) Healthy sibling + remove one job/receipt cleanly -> retained with original timestamps, PARTIAL
             j1 = cfg.qa_results_dir / "job-1"
@@ -497,29 +512,64 @@ class TestCollectorNegativeControls(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            snap1 = collect_snapshot(cfg)
-            # (d) QA mtime remains only source_at, not execution_at
-            ep1 = next(e for e in snap1.episodes if e.episode_id == "ep-qa-manifest-job-1")
-            self.assertIsNotNone(ep1.timestamps.source_at)
-            self.assertIsNone(ep1.timestamps.execution_at)
-            # Truthful repr for receipt_verified="false"
-            lean1 = next(e for e in snap1.evidence if e.namespace == "lean_formal")
-            self.assertTrue(any("receipt_verified='false'" in g for g in lean1.correspondence_gaps))
+            from srif_obs import qa_archive
 
-            # Now remove job-2 directory, Lean receipt, and Qual receipt without error; add 21 newer ECC rows
-            shutil.rmtree(j2)
-            (a1 / "proof_receipt.json").unlink()
-            (q1 / "result_manifest.json").unlink()
-            conn = sqlite3.connect(str(cfg.ecc_db_path))
-            for i in range(1, 22):
-                conn.execute(
-                    f"INSERT INTO sessions VALUES ('sess-new-{i:02d}', 'new {i}', 'proj', 'codex', '/w', "
-                    f"'active', NULL, NULL, '2026-12-05T19:{i:02d}:00Z', '2026-12-05T19:{i:02d}:00Z', '')"
+            def _fake_capture(d: Path):
+                return d.name
+
+            def _fake_import(snap_name: str, signer: object, expected_job_id: str | None = None):
+                rec = qa_archive.NormalizedQA(
+                    job_id=snap_name,
+                    repository="K0stIa/srif_vio",
+                    pr=123,
+                    base_sha="base000",
+                    tested_head_sha="head123",
+                    base_tree_sha="btree",
+                    tested_tree_sha="htree",
+                    profile="lean",
+                    driver_sha256="d" * 64,
+                    scope_digest="s" * 64,
+                    bundle_sha256="b" * 64,
+                    reported_status="pass",
+                    reported_qa_run_id="run-1",
+                    profile_contract_ref="ea10cf09",
+                    signer="independent-qa",
+                    provenance="signatures-and-digests-verified",
+                    assessment_scope="historical-signed-receipt",
+                    execution_time_reason="no execution timestamp in QA receipt",
+                    independent_profile_qualification="not-assessed",
                 )
-            conn.commit()
-            conn.close()
+                arts = (qa_archive.Artifact(name="manifest.json", data=b"{}", sha256="e" * 64),)
+                return qa_archive.ImportedQA(record=rec, artifacts=arts)
 
-            snap2 = collect_snapshot(cfg, previous_snapshot=snap1.to_dict())
+            with (
+                patch("srif_obs.qa_archive.signer_from_pinned_code", return_value=object()),
+                patch("srif_obs.qa_archive.capture_job", side_effect=_fake_capture),
+                patch("srif_obs.qa_archive.import_integrity", side_effect=_fake_import),
+            ):
+                snap1 = collect_snapshot(cfg)
+                # (d) QA mtime remains only source_at, not execution_at
+                ep1 = next(e for e in snap1.episodes if e.episode_id == "ep-qa-manifest-job-1")
+                self.assertIsNotNone(ep1.timestamps.source_at)
+                self.assertIsNone(ep1.timestamps.execution_at)
+                # Truthful repr for receipt_verified="false"
+                lean1 = next(e for e in snap1.evidence if e.namespace == "lean_formal")
+                self.assertTrue(any("receipt_verified='false'" in g for g in lean1.correspondence_gaps))
+
+                # Now remove job-2 directory, Lean receipt, and Qual receipt without error; add 21 newer ECC rows
+                shutil.rmtree(j2)
+                (a1 / "proof_receipt.json").unlink()
+                (q1 / "result_manifest.json").unlink()
+                conn = sqlite3.connect(str(cfg.ecc_db_path))
+                for i in range(1, 22):
+                    conn.execute(
+                        f"INSERT INTO sessions VALUES ('sess-new-{i:02d}', 'new {i}', 'proj', 'codex', '/w', "
+                        f"'active', NULL, NULL, '2026-12-05T19:{i:02d}:00Z', '2026-12-05T19:{i:02d}:00Z', '')"
+                    )
+                conn.commit()
+                conn.close()
+
+                snap2 = collect_snapshot(cfg, previous_snapshot=snap1.to_dict())
             self.assertEqual({e.episode_id for e in snap2.episodes}, {"ep-qa-manifest-job-1", "ep-qa-manifest-job-2"})
             self.assertTrue(any(e.namespace == "lean_formal" for e in snap2.evidence))
             self.assertTrue(any(e.namespace == "native_euroc" for e in snap2.evidence))
@@ -563,3 +613,47 @@ class TestCollectorNegativeControls(unittest.TestCase):
             self.assertTrue(trunc)
             self.assertEqual(len(dirs), 3)
             self.assertEqual(yielded, 4)
+
+    def test_c001_precision_and_selected_rollout_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            c001_dir = tmp / "c001"
+            for var in ("double", "native_fp32"):
+                ev = c001_dir / var / "evidence"
+                ev.mkdir(parents=True)
+                (ev / "simulation_summary.log").write_text("valid_arm_byte_comparisons=PASS\n", encoding="utf-8")
+
+            base = self._base_cfg(tmp)
+            cfg = CollectorConfig(
+                repo_root=base.repo_root,
+                srif_vio_checkout=base.srif_vio_checkout,
+                rc003_accept_dir=base.rc003_accept_dir,
+                qa_profile_path=base.qa_profile_path,
+                qa_admission_live_path=base.qa_admission_live_path,
+                qa_results_dir=base.qa_results_dir,
+                srif_fleet_dir=base.srif_fleet_dir,
+                lean_replay_dir=base.lean_replay_dir,
+                ecc_db_path=base.ecc_db_path,
+                nasiko_status_path=base.nasiko_status_path,
+                evidence_dir=base.evidence_dir,
+                links=base.links,
+                c001_freeze_dir=c001_dir,
+            )
+            snap = collect_snapshot(cfg)
+            c001_recs = [e for e in snap.evidence if e.namespace == "c001_precision"]
+            self.assertEqual(len(c001_recs), 2)
+            self.assertTrue(all(e.provenance == Provenance.VERIFIED for e in c001_recs))
+            c001_cov = next(c for c in snap.coverage if c.family == "c001_precision")
+            self.assertEqual(c001_cov.handled, 2)
+            num_assess = next(a for a in snap.assessments if a.lane == EvidenceLane.NUMERICAL_VERIFICATION)
+            self.assertEqual(num_assess.provenance, Provenance.VERIFIED)
+
+        repo_root = Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            ["python3", str(repo_root / "scripts" / "selected_rollout.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("--enqueue", proc.stdout)

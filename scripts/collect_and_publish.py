@@ -38,7 +38,9 @@ def main() -> int:
         links=dict(raw_cfg.get("links", {})),
         board_facts_path=Path(raw_cfg["board_facts_path"]) if raw_cfg.get("board_facts_path") else None,
         ecc_linkage_path=Path(raw_cfg["ecc_linkage_path"]) if raw_cfg.get("ecc_linkage_path") else None,
-        qa_trusted_pubkey=raw_cfg.get("qa_trusted_pubkey"),
+        qa_consume_path=Path(raw_cfg["qa_consume_path"]) if raw_cfg.get("qa_consume_path") else None,
+        qa_consume_git_blob=raw_cfg.get("qa_consume_git_blob"),
+        c001_freeze_dir=Path(raw_cfg["c001_freeze_dir"]) if raw_cfg.get("c001_freeze_dir") else None,
     )
 
     publisher = SnapshotPublisher(args.publish_dir)

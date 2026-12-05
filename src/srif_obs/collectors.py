@@ -5,16 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import sqlite3
 import stat
 import subprocess
-import tarfile
 from typing import Any
 from urllib.parse import urlparse
+
+from . import qa_archive
 
 from .contracts import (
     Applicability,
@@ -102,57 +102,6 @@ def _read_json_object_bounded(
     if not isinstance(parsed, dict):
         return None, None, False, f"non-object JSON (expected dict): {path}"
     return parsed, raw, False, None
-
-
-def _read_qa_files_from_tar_bytes(
-    tar_bytes: bytes, max_member_bytes: int = DEFAULT_MAX_JSON_BYTES
-) -> tuple[dict[str, Any] | None, bytes | None, bytes | None]:
-    """Read qa-result.json (parsed + raw) and qa-result.json.sig from bounded evidence.tar in memory."""
-    res_obj: dict[str, Any] | None = None
-    res_raw: bytes | None = None
-    sig_raw: bytes | None = None
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
-            for member in tf.getmembers():
-                name = member.name.lstrip("./")
-                if not member.isfile() or member.size > max_member_bytes:
-                    continue
-                if name == "qa-result.json":
-                    fobj = tf.extractfile(member)
-                    if fobj is not None:
-                        res_raw = fobj.read(max_member_bytes)
-                        parsed = json.loads(res_raw.decode("utf-8"))
-                        if isinstance(parsed, dict):
-                            res_obj = parsed
-                elif name == "qa-result.json.sig":
-                    fobj = tf.extractfile(member)
-                    if fobj is not None:
-                        sig_raw = fobj.read(65_536)
-    except (tarfile.TarError, UnicodeDecodeError, json.JSONDecodeError, OSError):
-        return None, None, None
-    return res_obj, res_raw, sig_raw
-
-
-def _verify_ssh_sig(pubkey: str, principal: str, namespace: str, payload: bytes, signature: bytes) -> bool:
-    """Verify SSH signature using ssh-keygen -Y verify in a temporary directory."""
-    import tempfile
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            allowed = td_path / "allowed_signers"
-            sig_path = td_path / "payload.sig"
-            allowed.write_text(f"{principal} {pubkey}\n", encoding="ascii")
-            sig_path.write_bytes(signature)
-            proc = subprocess.run(
-                ["/usr/bin/ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", principal, "-n", namespace, "-s", str(sig_path)],
-                input=payload,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-            return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
 
 
 def _git_rev_parse(repo_dir: Path, ref: str = "HEAD") -> tuple[str | None, str | None]:
@@ -369,7 +318,9 @@ class CollectorConfig:
     links: dict[str, str]
     board_facts_path: Path | None = None
     ecc_linkage_path: Path | None = None
-    qa_trusted_pubkey: str | None = None
+    qa_consume_path: Path | None = None
+    qa_consume_git_blob: str | None = None
+    c001_freeze_dir: Path | None = None
     max_evidence_bytes: int = DEFAULT_MAX_EVIDENCE_BYTES
 
 
@@ -558,113 +509,87 @@ def collect_snapshot(
         if dir_trunc:
             qa_trunc = True
         qa_reasons.extend(dir_reasons)
+
+        signer: qa_archive.TrustedSigner | None = None
+        if cfg.qa_consume_path and cfg.qa_consume_git_blob:
+            try:
+                signer = qa_archive.signer_from_pinned_code(
+                    cfg.qa_consume_path,
+                    cfg.qa_consume_git_blob,
+                )
+            except (qa_archive.ImportRejected, OSError) as exc:
+                qa_inacc += 1
+                qa_reasons.append(f"QA trust anchor rejected: {exc}")
+        else:
+            qa_reasons.append("QA trust anchor not configured (qa_consume_path/qa_consume_git_blob required)")
+
         for entry in qa_entries:
             qa_obs += 1
             if entry.name == ".staging":
                 qa_skipped += 1
                 continue
-            m_data, manifest_raw, m_trunc, m_err = _read_json_object_bounded(entry / "manifest.json", cfg.qa_results_dir)
-            if m_trunc:
-                qa_trunc = True
-            if m_data is None or manifest_raw is None:
-                if m_err and "permission denied" in m_err:
+            if signer is None:
+                qa_skipped += 1
+                continue
+
+            try:
+                qa_snap = qa_archive.capture_job(entry)
+                imp = qa_archive.import_integrity(qa_snap, signer, expected_job_id=entry.name)
+            except (qa_archive.ImportRejected, OSError) as exc:
+                err_str = str(exc)
+                if "permission denied" in err_str.lower() or isinstance(exc, PermissionError):
                     qa_inacc += 1
                 else:
                     qa_skipped += 1
-                if m_err:
-                    qa_reasons.append(m_err)
+                qa_reasons.append(f"QA job {entry.name} rejected: {err_str}")
                 continue
 
-            if m_data.get("repository") != repo_name or m_data.get("schema") != "srif-vio-qa-job-v1":
+            r = imp.record
+            if r.repository != repo_name:
                 qa_skipped += 1
-                qa_reasons.append(f"rejected QA manifest {entry.name}: repo/schema mismatch")
+                qa_reasons.append(f"rejected QA job {entry.name}: repository mismatch ({r.repository})")
                 continue
 
-            pr_num = m_data.get("pr")
-            job_id = str(m_data.get("job_id") or entry.name)
-            tested_sha = m_data.get("head")
-            pinned_head = qa_heads.get(str(pr_num)) if pr_num is not None else None
+            manifest_digest = ""
+            manifest_len = 0
+            for art in imp.artifacts:
+                d, n = store.put(f"qa-{r.job_id}-{art.name}", art.data)
+                if art.name == "manifest.json":
+                    manifest_digest, manifest_len = d, n
+
+            pinned_head = qa_heads.get(str(r.pr)) if r.pr is not None else None
             src_time = _mtime_iso(entry / "manifest.json")
-
-            ev_tar = entry / "evidence.tar"
-            ev_sha_expected = m_data.get("evidence_sha256")
-            ev_bytes, ev_trunc, ev_err = _read_bytes_bounded(
-                ev_tar, cfg.qa_results_dir, max_bytes=cfg.max_evidence_bytes
-            )
-            if ev_trunc:
-                qa_trunc = True
-
-            prov = Provenance.UNVERIFIED
-            gaps: list[str] = []
-            qa_res_obj: dict[str, Any] | None = None
-            qa_res_raw: bytes | None = None
-            qa_sig_raw: bytes | None = None
-            if ev_bytes is not None and isinstance(ev_sha_expected, str):
-                actual_sha = hashlib.sha256(ev_bytes).hexdigest()
-                if actual_sha != ev_sha_expected:
-                    prov = Provenance.CONFLICTING
-                    gaps.append(f"evidence.tar sha256 mismatch: expected {ev_sha_expected}, got {actual_sha}")
-                else:
-                    qa_res_obj, qa_res_raw, qa_sig_raw = _read_qa_files_from_tar_bytes(ev_bytes)
-                    manifest_sig_bytes, _, _ = _read_bytes_bounded(entry / "manifest.json.sig", cfg.qa_results_dir, max_bytes=65_536)
-                    if cfg.qa_trusted_pubkey and qa_res_raw and qa_sig_raw and manifest_sig_bytes:
-                        ok_job = _verify_ssh_sig(cfg.qa_trusted_pubkey, "independent-qa", "srif-vio-qa-job-v1", manifest_raw, manifest_sig_bytes)
-                        ok_res = _verify_ssh_sig(cfg.qa_trusted_pubkey, "independent-qa", "srif-vio-qa-v1", qa_res_raw, qa_sig_raw)
-                        if ok_job and ok_res:
-                            prov = Provenance.VERIFIED
-                        else:
-                            prov = Provenance.CONFLICTING
-                            gaps.append(f"SSH signature verification failed (job={ok_job}, result={ok_res})")
-                    else:
-                        gaps.append("evidence.tar sha256 matched; signature not verified (missing key or .sig)")
-                    store.put(f"qa-tar-{job_id}", ev_bytes)
-                    if qa_res_raw is not None:
-                        store.put(f"qa-result-{job_id}", qa_res_raw)
-            else:
-                gaps.append(ev_err or "missing evidence_sha256 or evidence.tar")
-
             app = Applicability.UNKNOWN
-            if current_sha and tested_sha:
-                app = Applicability.CURRENT if current_sha == tested_sha else Applicability.HISTORICAL
-            elif tested_sha:
+            if current_sha and r.tested_head_sha:
+                app = Applicability.CURRENT if current_sha == r.tested_head_sha else Applicability.HISTORICAL
+            elif r.tested_head_sha:
                 app = Applicability.HISTORICAL
 
-            # Extract real verdict/lean/axiom facts from qa-result.json inside evidence.tar when present
-            recorded_verdict = _parse_verdict(m_data.get("verdict"))
-            exec_st = ExecutionStatus.UNKNOWN
-            assumptions = [f"profile={m_data.get('profile', 'unknown')}"]
-            if pinned_head and tested_sha and pinned_head == tested_sha:
-                assumptions.append("qa_profile_pinned_head_match=true")
-            checker = "srif-qa-worker"
-            if qa_res_obj and qa_res_obj.get("schema") == "srif-vio-qa-v1":
-                if qa_res_obj.get("repository") == repo_name and qa_res_obj.get("head_sha") == tested_sha:
-                    st_str = str(qa_res_obj.get("status") or "").lower()
-                    if st_str == "pass":
-                        recorded_verdict = Verdict.VERIFIED
-                        exec_st = ExecutionStatus.COMPLETED
-                    elif st_str == "fail":
-                        recorded_verdict = Verdict.NOT_VERIFIED
-                        exec_st = ExecutionStatus.FAILED
-                    lean_ver = (qa_res_obj.get("runtime") or {}).get("lean")
-                    if lean_ver:
-                        checker = str(lean_ver)
-                    axioms = (qa_res_obj.get("tests") or {}).get("axiom_reports") or []
-                    for ax in axioms[:3]:
-                        assumptions.append(str(ax))
-                else:
-                    prov = Provenance.CONFLICTING
-                    gaps.append("qa-result.json repository/head_sha mismatch with manifest.json")
+            st_str = r.reported_status.lower()
+            if st_str == "pass":
+                recorded_verdict: Verdict | None = Verdict.VERIFIED
+                exec_st = ExecutionStatus.COMPLETED
+            elif st_str == "fail":
+                recorded_verdict = Verdict.NOT_VERIFIED
+                exec_st = ExecutionStatus.FAILED
             else:
-                if recorded_verdict is None:
-                    gaps.append("no verdict recorded in QA manifest or qa-result.json")
+                recorded_verdict = None
+                exec_st = ExecutionStatus.UNKNOWN
 
-            ev_id = f"qa-manifest-{job_id}"
-            digest, byte_len = store.put(ev_id, manifest_raw)
+            assumptions = [
+                f"profile={r.profile}",
+                f"assessment_scope={r.assessment_scope}",
+                f"independent_profile_qualification={r.independent_profile_qualification}",
+            ]
+            if pinned_head and r.tested_head_sha and pinned_head == r.tested_head_sha:
+                assumptions.append("qa_profile_pinned_head_match=true")
+
+            ev_id = f"qa-manifest-{r.job_id}"
             qa_ts = Timestamps(
                 collection_at=now,
                 source_at=src_time,
                 execution_at=None,
-                missing_reasons={"execution_at": "QA identity manifest has no qualified execution timestamp"},
+                missing_reasons={"execution_at": r.execution_time_reason},
             )
             ev_rec = EvidenceRecord(
                 evidence_id=ev_id,
@@ -672,17 +597,17 @@ def collect_snapshot(
                 lane=EvidenceLane.MATH_PROOF,
                 repository=repo_name,
                 owner="srif-rc003-qa",
-                sha256=digest,
-                byte_length=byte_len,
+                sha256=manifest_digest,
+                byte_length=manifest_len,
                 source_path=str(entry / "manifest.json"),
-                tested_sha=tested_sha,
+                tested_sha=r.tested_head_sha,
                 assumptions=assumptions,
-                scope=f"PR #{pr_num} QA job {job_id[:12]} ({m_data.get('profile', 'unknown')})",
-                checker=checker,
+                scope=f"PR #{r.pr} QA job {r.job_id[:12]} ({r.profile})",
+                checker=f"qa_archive ({r.provenance})",
                 recorded_verdict=recorded_verdict,
                 applicability=app,
-                provenance=prov,
-                correspondence_gaps=gaps,
+                provenance=Provenance.VERIFIED,
+                correspondence_gaps=[],
                 timestamps=qa_ts,
             )
             ep_rec = EvaluationEpisode(
@@ -693,9 +618,9 @@ def collect_snapshot(
                 execution=exec_st,
                 verdict=recorded_verdict,
                 applicability=app,
-                provenance=prov,
+                provenance=Provenance.VERIFIED,
                 timestamps=qa_ts,
-                summary=f"QA job {job_id[:12]} (pr={pr_num}, head={str(tested_sha or '')[:12]})",
+                summary=f"QA job {r.job_id[:12]} (pr={r.pr}, head={str(r.tested_head_sha or '')[:12]})",
             )
             qa_ev_merged[ev_rec.evidence_id] = ev_rec
             qa_ep_merged[ep_rec.episode_id] = ep_rec
@@ -973,6 +898,81 @@ def collect_snapshot(
         )
     )
     coverage.append(SourceCoverage(family="native_euroc", observed=qual_obs, handled=qual_handled, skipped=qual_skipped, inaccessible=0 if qual_root.exists() else 1))
+
+    # 5c. C001 Precision (double vs native_fp32) + explicit coverage for repo-absent families
+    c001_obs = c001_handled = c001_skipped = c001_inacc = 0
+    c001_reasons: list[str] = []
+    if cfg.c001_freeze_dir and cfg.c001_freeze_dir.exists():
+        for variant in ("double", "native_fp32"):
+            sim_log = cfg.c001_freeze_dir / variant / "evidence" / "simulation_summary.log"
+            c001_obs += 1
+            raw_log, l_trunc, l_err = _read_bytes_bounded(sim_log, cfg.c001_freeze_dir)
+            if l_trunc:
+                c001_reasons.append(f"truncated {sim_log}")
+            if raw_log is None:
+                c001_inacc += 1
+                if l_err:
+                    c001_reasons.append(l_err)
+                continue
+            text = raw_log.decode("utf-8", errors="replace")
+            arm_pass = "valid_arm_byte_comparisons=PASS" in text
+            ev_id = f"c001-{variant}-simulation"
+            digest, byte_len = store.put(ev_id, raw_log)
+            evidence.append(
+                EvidenceRecord(
+                    evidence_id=ev_id,
+                    namespace="c001_precision",
+                    lane=EvidenceLane.NUMERICAL_VERIFICATION,
+                    repository=repo_name,
+                    owner="c001-source-freeze",
+                    sha256=digest,
+                    byte_length=byte_len,
+                    source_path=str(sim_log),
+                    tested_sha=None,
+                    assumptions=[f"precision={variant}", "valid_arm_byte_comparisons=" + ("PASS" if arm_pass else "UNKNOWN")],
+                    scope=f"C001 {variant} simulation_summary.log",
+                    checker="c001_source_freeze_r2",
+                    recorded_verdict=Verdict.VERIFIED if arm_pass else None,
+                    applicability=Applicability.HISTORICAL,
+                    provenance=Provenance.VERIFIED if arm_pass else Provenance.UNVERIFIED,
+                    correspondence_gaps=["historical frozen C001 precision archive; not re-executed on current HEAD"],
+                    timestamps=Timestamps(collection_at=now, source_at=_mtime_iso(sim_log)),
+                )
+            )
+            c001_handled += 1
+        sources.append(
+            SourceStatus(
+                namespace="c001_precision",
+                health=SourceHealth.PARTIAL if c001_reasons else SourceHealth.OK,
+                collection_at=now,
+                source_at=_mtime_iso(cfg.c001_freeze_dir),
+                reason="; ".join(c001_reasons) or None,
+                record_count=c001_handled,
+            )
+        )
+    else:
+        c001_inacc = 1
+        sources.append(
+            SourceStatus(
+                namespace="c001_precision",
+                health=SourceHealth.UNAVAILABLE,
+                collection_at=now,
+                reason="c001_freeze_dir not configured or missing",
+                record_count=0,
+            )
+        )
+    coverage.append(SourceCoverage(family="c001_precision", observed=c001_obs, handled=c001_handled, skipped=c001_skipped, inaccessible=c001_inacc))
+
+    for fam, rel_path in (
+        ("c000_architecture", "md/c000"),
+        ("loop_evidence", "md/loop"),
+        ("rc_baseline", "formal/rc/baseline/manifest.json"),
+        ("pr149_report", "formal/rc/pr149/REPORT.md"),
+        ("fixed_camera_ref", "formal/rc/fixed_camera/reference-report.json"),
+    ):
+        probe = cfg.srif_vio_checkout / rel_path
+        if not probe.exists():
+            coverage.append(SourceCoverage(family=fam, observed=0, handled=0, skipped=0, inaccessible=1, note="absent on current srif_vio_checkout"))
 
     # 6. Four independent lane assessments (per evidence/claim/revision)
     for lane in EvidenceLane:

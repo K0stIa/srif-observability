@@ -353,6 +353,7 @@ class TestCollectorNegativeControls(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            from srif_obs.contracts import Verdict
             snap = collect_snapshot(cfg)
             self.assertIsNone(snap.profile.allow_auto_on_production)
             self.assertIn("allow_auto_on_production", snap.profile.missing_reasons)
@@ -639,14 +640,22 @@ class TestCollectorNegativeControls(unittest.TestCase):
                 links=base.links,
                 c001_freeze_dir=c001_dir,
             )
+            from srif_obs.contracts import Verdict
             snap = collect_snapshot(cfg)
             c001_recs = [e for e in snap.evidence if e.namespace == "c001_precision"]
             self.assertEqual(len(c001_recs), 2)
-            self.assertTrue(all(e.provenance == Provenance.VERIFIED for e in c001_recs))
+            self.assertTrue(all(e.provenance == Provenance.UNVERIFIED for e in c001_recs))
+            self.assertTrue(all(e.recorded_verdict == Verdict.VERIFIED for e in c001_recs))
+            self.assertTrue(all(e.tested_sha is None for e in c001_recs))
             c001_cov = next(c for c in snap.coverage if c.family == "c001_precision")
             self.assertEqual(c001_cov.handled, 2)
             num_assess = next(a for a in snap.assessments if a.lane == EvidenceLane.NUMERICAL_VERIFICATION)
-            self.assertEqual(num_assess.provenance, Provenance.VERIFIED)
+            self.assertEqual(num_assess.provenance, Provenance.UNVERIFIED)
+
+            # Negative control: frozen_importer rejects missing inventory cleanly
+            from srif_obs.frozen_importer import FrozenImportError, import_frozen_archive
+            with self.assertRaises(FrozenImportError):
+                import_frozen_archive(tmp / "missing_inv.json", tmp, tmp / "frozen_state")
 
         repo_root = Path(__file__).resolve().parents[1]
         proc = subprocess.run(

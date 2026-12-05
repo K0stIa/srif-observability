@@ -14,7 +14,7 @@ import subprocess
 from typing import Any
 from urllib.parse import urlparse
 
-from . import qa_archive
+from . import frozen_importer, qa_archive
 
 from .contracts import (
     Applicability,
@@ -321,6 +321,11 @@ class CollectorConfig:
     qa_consume_path: Path | None = None
     qa_consume_git_blob: str | None = None
     c001_freeze_dir: Path | None = None
+    frozen_inventory_path: Path | None = None
+    frozen_git_dir: Path | None = None
+    frozen_state_dir: Path | None = None
+    frozen_extras_receipt_path: Path | None = None
+    pr149_archive_path: Path | None = None
     max_evidence_bytes: int = DEFAULT_MAX_EVIDENCE_BYTES
 
 
@@ -502,7 +507,7 @@ def collect_snapshot(
     prior_qa_ep = _prior_by_id(previous_snapshot, "episodes", "rc003_qa", "episode_id", _hydrate_episode)
     qa_ev_merged: dict[str, EvidenceRecord] = {}
     qa_ep_merged: dict[str, EvaluationEpisode] = {}
-    qa_obs = qa_handled = qa_skipped = qa_inacc = 0
+    qa_obs = qa_handled = qa_skipped = qa_failed = qa_inacc = 0
 
     if cfg.qa_results_dir.exists():
         qa_entries, dir_trunc, dir_reasons = _bounded_dirs(cfg.qa_results_dir, 50)
@@ -552,10 +557,15 @@ def collect_snapshot(
 
             manifest_digest = ""
             manifest_len = 0
-            for art in imp.artifacts:
-                d, n = store.put(f"qa-{r.job_id}-{art.name}", art.data)
-                if art.name == "manifest.json":
-                    manifest_digest, manifest_len = d, n
+            try:
+                for art in imp.artifacts:
+                    d, n = store.put(f"qa-{r.job_id}-{art.name}", art.data)
+                    if art.name == "manifest.json":
+                        manifest_digest, manifest_len = d, n
+            except (OSError, ValueError) as exc:
+                qa_failed += 1
+                qa_reasons.append(f"QA job {entry.name} artifact persistence failed: {exc}")
+                continue
 
             pinned_head = qa_heads.get(str(r.pr)) if r.pr is not None else None
             src_time = _mtime_iso(entry / "manifest.json")
@@ -649,7 +659,18 @@ def collect_snapshot(
             record_count=len(qa_ep_merged),
         )
     )
-    coverage.append(SourceCoverage(family="formal_qa", observed=qa_obs, handled=qa_handled, skipped=qa_skipped, inaccessible=qa_inacc))
+    qa_retained = max(0, len(qa_ep_merged) - qa_handled)
+    coverage.append(
+        SourceCoverage(
+            family="formal_qa",
+            observed=qa_obs,
+            handled=qa_handled,
+            retained=qa_retained,
+            skipped=qa_skipped,
+            failed=qa_failed,
+            inaccessible=qa_inacc,
+        )
+    )
 
     # 4. Lean Formal Replay & Legacy Proof Receipts (lean_formal -> MATH_PROOF)
     prior_lean = _prior_by_id(previous_snapshot, "evidence", "lean_formal", "evidence_id", _hydrate_evidence)
@@ -899,8 +920,10 @@ def collect_snapshot(
     )
     coverage.append(SourceCoverage(family="native_euroc", observed=qual_obs, handled=qual_handled, skipped=qual_skipped, inaccessible=0 if qual_root.exists() else 1))
 
-    # 5c. C001 Precision (double vs native_fp32) + explicit coverage for repo-absent families
-    c001_obs = c001_handled = c001_skipped = c001_inacc = 0
+    # 5c. C001 Precision (double vs native_fp32) + retention
+    prior_c001 = _prior_by_id(previous_snapshot, "evidence", "c001_precision", "evidence_id", _hydrate_evidence)
+    c001_merged: dict[str, EvidenceRecord] = {}
+    c001_obs = c001_handled = c001_skipped = c001_failed = c001_inacc = 0
     c001_reasons: list[str] = []
     if cfg.c001_freeze_dir and cfg.c001_freeze_dir.exists():
         for variant in ("double", "native_fp32"):
@@ -917,29 +940,39 @@ def collect_snapshot(
             text = raw_log.decode("utf-8", errors="replace")
             arm_pass = "valid_arm_byte_comparisons=PASS" in text
             ev_id = f"c001-{variant}-simulation"
-            digest, byte_len = store.put(ev_id, raw_log)
-            evidence.append(
-                EvidenceRecord(
-                    evidence_id=ev_id,
-                    namespace="c001_precision",
-                    lane=EvidenceLane.NUMERICAL_VERIFICATION,
-                    repository=repo_name,
-                    owner="c001-source-freeze",
-                    sha256=digest,
-                    byte_length=byte_len,
-                    source_path=str(sim_log),
-                    tested_sha=None,
-                    assumptions=[f"precision={variant}", "valid_arm_byte_comparisons=" + ("PASS" if arm_pass else "UNKNOWN")],
-                    scope=f"C001 {variant} simulation_summary.log",
-                    checker="c001_source_freeze_r2",
-                    recorded_verdict=Verdict.VERIFIED if arm_pass else None,
-                    applicability=Applicability.HISTORICAL,
-                    provenance=Provenance.VERIFIED if arm_pass else Provenance.UNVERIFIED,
-                    correspondence_gaps=["historical frozen C001 precision archive; not re-executed on current HEAD"],
-                    timestamps=Timestamps(collection_at=now, source_at=_mtime_iso(sim_log)),
-                )
+            try:
+                digest, byte_len = store.put(ev_id, raw_log)
+            except (OSError, ValueError) as exc:
+                c001_failed += 1
+                c001_reasons.append(f"c001 {variant} persistence failed: {exc}")
+                continue
+            c001_merged[ev_id] = EvidenceRecord(
+                evidence_id=ev_id,
+                namespace="c001_precision",
+                lane=EvidenceLane.NUMERICAL_VERIFICATION,
+                repository=repo_name,
+                owner="c001-source-freeze",
+                sha256=digest,
+                byte_length=byte_len,
+                source_path=str(sim_log),
+                tested_sha=None,
+                assumptions=[
+                    f"precision={variant}",
+                    "log_reported_valid_arm_byte_comparisons=" + ("PASS" if arm_pass else "UNKNOWN"),
+                ],
+                scope=f"C001 {variant} simulation_summary.log",
+                checker="c001_source_freeze_r2",
+                recorded_verdict=Verdict.VERIFIED if arm_pass else None,
+                applicability=Applicability.HISTORICAL,
+                provenance=Provenance.UNVERIFIED,
+                correspondence_gaps=[
+                    "historical frozen C001 precision archive; PASS is log-reported claim only; missing inventory/revision/precision binding"
+                ],
+                timestamps=Timestamps(collection_at=now, source_at=_mtime_iso(sim_log)),
             )
             c001_handled += 1
+        _retain_unobserved(c001_merged, prior_c001, c001_reasons, "C001 precision")
+        evidence.extend(c001_merged.values())
         sources.append(
             SourceStatus(
                 namespace="c001_precision",
@@ -947,32 +980,376 @@ def collect_snapshot(
                 collection_at=now,
                 source_at=_mtime_iso(cfg.c001_freeze_dir),
                 reason="; ".join(c001_reasons) or None,
-                record_count=c001_handled,
+                record_count=len(c001_merged),
             )
         )
     else:
+        _retain_unobserved(c001_merged, prior_c001, c001_reasons, "C001 precision")
+        evidence.extend(c001_merged.values())
         c001_inacc = 1
         sources.append(
             SourceStatus(
                 namespace="c001_precision",
-                health=SourceHealth.UNAVAILABLE,
+                health=SourceHealth.PARTIAL if c001_merged else SourceHealth.UNAVAILABLE,
                 collection_at=now,
-                reason="c001_freeze_dir not configured or missing",
-                record_count=0,
+                reason="; ".join(c001_reasons) or "c001_freeze_dir not configured or missing",
+                record_count=len(c001_merged),
             )
         )
-    coverage.append(SourceCoverage(family="c001_precision", observed=c001_obs, handled=c001_handled, skipped=c001_skipped, inaccessible=c001_inacc))
+    c001_retained = max(0, len(c001_merged) - c001_handled)
+    coverage.append(
+        SourceCoverage(
+            family="c001_precision",
+            observed=c001_obs,
+            handled=c001_handled,
+            retained=c001_retained,
+            skipped=c001_skipped,
+            failed=c001_failed,
+            inaccessible=c001_inacc,
+        )
+    )
 
-    for fam, rel_path in (
-        ("c000_architecture", "md/c000"),
-        ("loop_evidence", "md/loop"),
-        ("rc_baseline", "formal/rc/baseline/manifest.json"),
-        ("pr149_report", "formal/rc/pr149/REPORT.md"),
-        ("fixed_camera_ref", "formal/rc/fixed_camera/reference-report.json"),
-    ):
-        probe = cfg.srif_vio_checkout / rel_path
-        if not probe.exists():
-            coverage.append(SourceCoverage(family=fam, observed=0, handled=0, skipped=0, inaccessible=1, note="absent on current srif_vio_checkout"))
+    # 5d. Frozen 33-file archive projection (data-only verified Git blobs + pure projection)
+    prior_frozen = _prior_by_id(previous_snapshot, "evidence", "frozen_archive", "evidence_id", _hydrate_evidence)
+    frozen_merged: dict[str, EvidenceRecord] = {}
+    frozen_reasons: list[str] = []
+    frozen_proj: dict[str, Any] | None = None
+    if cfg.frozen_inventory_path and cfg.frozen_git_dir and cfg.frozen_state_dir:
+        try:
+            fres = frozen_importer.import_frozen_archive(
+                cfg.frozen_inventory_path,
+                cfg.frozen_git_dir,
+                cfg.frozen_state_dir,
+            )
+            candidate_proj = fres.projection
+            receipt_bytes = (json.dumps(fres.receipt, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            proj_bytes = (json.dumps(candidate_proj, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            rec_id = f"frozen33-receipt-{hashlib.sha256(receipt_bytes).hexdigest()[:12]}"
+            proj_id = f"frozen33-projection-{hashlib.sha256(proj_bytes).hexdigest()[:12]}"
+            rec_digest, rec_len = store.put(rec_id, receipt_bytes)
+            proj_digest, proj_len = store.put(proj_id, proj_bytes)
+            frozen_proj = candidate_proj
+            fams = frozen_proj["families"]
+            archive_commit = fres.receipt["source_commit"]
+
+            baseline = fams["baseline"]
+            frozen_merged["frozen-baseline"] = EvidenceRecord(
+                evidence_id="frozen-baseline",
+                namespace="frozen_archive",
+                lane=EvidenceLane.MATH_PROOF,
+                repository=repo_name,
+                owner="srif-frozen-archive",
+                sha256=rec_digest,
+                byte_length=rec_len,
+                source_path=f"{archive_commit}:formal/rc/baseline/manifest.json",
+                tested_sha="58193d0cbf0ccc30dffe4903d8cba188bd34a9e1",
+                assumptions=[f"archive_commit={archive_commit}", "fresh_kernel_check=False"],
+                scope="Frozen RC baseline formal/finite verification",
+                checker="frozen_projection",
+                recorded_verdict=Verdict.VERIFIED if baseline["reported_exit"]["parsed_value"] == 0 else Verdict.NOT_VERIFIED,
+                applicability=Applicability.HISTORICAL,
+                provenance=Provenance.VERIFIED,
+                correspondence_gaps=["historical frozen archive; archive commit != tested SHA; no trajectory claim"],
+                timestamps=Timestamps(
+                    collection_at=now,
+                    source_at=None,
+                    execution_at=baseline["execution_finished_at"]["parsed_value"],
+                    missing_reasons={"source_at": "no separate source timestamp beyond execution_finished_at"},
+                ),
+            )
+            frozen_merged["frozen-pr149"] = EvidenceRecord(
+                evidence_id="frozen-pr149",
+                namespace="frozen_archive",
+                lane=EvidenceLane.IMPL_CORRESPONDENCE,
+                repository=repo_name,
+                owner="srif-frozen-archive",
+                sha256=proj_digest,
+                byte_length=proj_len,
+                source_path=f"{archive_commit}:docs/super-board/runs/issue-147-qa-v9/REPORT.md",
+                tested_sha="b82f59e99ab552ab4d70f53de89e17a27071f15a",
+                assumptions=[f"archive_commit={archive_commit}", "contract_ctests=5", "ordered_events=21"],
+                scope="Frozen PR149 correspondence & finite synthetic scope",
+                checker="frozen_projection",
+                recorded_verdict=None,
+                applicability=Applicability.HISTORICAL,
+                provenance=Provenance.VERIFIED,
+                correspondence_gaps=["historical frozen report; native archive bytes not selected; aggregate card"],
+                timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
+            )
+            frozen_merged["frozen-fixed-camera"] = EvidenceRecord(
+                evidence_id="frozen-fixed-camera",
+                namespace="frozen_archive",
+                lane=EvidenceLane.TRAJECTORY_QUALITY,
+                repository=repo_name,
+                owner="srif-frozen-archive",
+                sha256=proj_digest,
+                byte_length=proj_len,
+                source_path=f"{archive_commit}:audit/fixed-camera-euroc/reference-report.json",
+                tested_sha=None,
+                assumptions=[
+                    f"archive_commit={archive_commit}",
+                    f"arm_records={frozen_proj['coverage']['fixed_camera_arm_records']}",
+                    f"source_decision={fams['fixed_camera']['source_decision']['value']}",
+                ],
+                scope="Frozen fixed-camera EuRoC reference (36 arm measurements)",
+                checker="frozen_projection",
+                recorded_verdict=None,
+                applicability=Applicability.HISTORICAL,
+                provenance=Provenance.VERIFIED,
+                correspondence_gaps=["historical fixed-camera-euroc profile only; not re-executed on current HEAD; aggregate card"],
+                timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
+            )
+            frozen_merged["frozen-model-profile-ab"] = EvidenceRecord(
+                evidence_id="frozen-model-profile-ab",
+                namespace="frozen_archive",
+                lane=EvidenceLane.TRAJECTORY_QUALITY,
+                repository=repo_name,
+                owner="srif-frozen-archive",
+                sha256=proj_digest,
+                byte_length=proj_len,
+                source_path=f"{archive_commit}:audit/2026-11-19/model-profile-ab/manifest.json",
+                tested_sha=None,
+                assumptions=[f"archive_commit={archive_commit}", f"sequences={frozen_proj['coverage']['model_profile_ab_sequence_records']}"],
+                scope="Frozen model-profile-ab manifest (6 sequences, kept separate from fixed-camera)",
+                checker="frozen_projection",
+                recorded_verdict=None,
+                applicability=Applicability.HISTORICAL,
+                provenance=Provenance.VERIFIED,
+                correspondence_gaps=["one published metric object per sequence; separate profile from fixed-camera-pixel-v1"],
+                timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
+            )
+            s001 = fams["s001"]
+            s001_cv = s001.get("checker_verdict", {}).get("values", {})
+            frozen_merged["frozen-s001-loop"] = EvidenceRecord(
+                evidence_id="frozen-s001-loop",
+                namespace="frozen_archive",
+                lane=EvidenceLane.IMPL_CORRESPONDENCE,
+                repository=repo_name,
+                owner="srif-frozen-archive",
+                sha256=proj_digest,
+                byte_length=proj_len,
+                source_path=f"{archive_commit}:md/loop/S001_CHECKER_VERDICT.json",
+                tested_sha=None,
+                assumptions=[
+                    f"archive_commit={archive_commit}",
+                    f"checker_passed={s001_cv.get('passed')}",
+                    "merge_allowed=False",
+                    "measurements_reusable=False",
+                ],
+                scope="Frozen S001 & loop context ledgers (non-authorizing)",
+                checker="frozen_projection",
+                recorded_verdict=None,
+                applicability=Applicability.HISTORICAL,
+                provenance=Provenance.VERIFIED,
+                correspondence_gaps=["S001 SHADOW_COMPLETE; merge_allowed=false; measurements_reusable=false"],
+                timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
+            )
+            c000_sum = fams["c000"].get("reported_compiler_summary", {}).get("values", {})
+            frozen_merged["frozen-c000"] = EvidenceRecord(
+                evidence_id="frozen-c000",
+                namespace="frozen_archive",
+                lane=EvidenceLane.NUMERICAL_VERIFICATION,
+                repository=repo_name,
+                owner="srif-frozen-archive",
+                sha256=proj_digest,
+                byte_length=proj_len,
+                source_path=f"{archive_commit}:md/loop/c000/C000_COMPILED_EVIDENCE.json",
+                tested_sha=None,
+                assumptions=[
+                    f"archive_commit={archive_commit}",
+                    f"c000_job_ate_records={frozen_proj['coverage']['c000_job_ate_records']}",
+                    f"authorization_scope={c000_sum.get('authorization_scope')}",
+                    "authorizing=False",
+                ],
+                scope="Frozen C000 compiled evidence (188 jobs, C000_REPLAY_ONLY)",
+                checker="frozen_projection",
+                recorded_verdict=None,
+                applicability=Applicability.HISTORICAL,
+                provenance=Provenance.VERIFIED,
+                correspondence_gaps=["raw corpus (1380 artifacts / 328810643B) not fetched; authorizing=false; aggregate card"],
+                timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
+            )
+            frozen_merged["frozen-c001"] = EvidenceRecord(
+                evidence_id="frozen-c001",
+                namespace="frozen_archive",
+                lane=EvidenceLane.NUMERICAL_VERIFICATION,
+                repository=repo_name,
+                owner="srif-frozen-archive",
+                sha256=proj_digest,
+                byte_length=proj_len,
+                source_path=f"{archive_commit}:md/loop/c001/evidence/C001_ATE_LOOK_1.json",
+                tested_sha=None,
+                assumptions=[
+                    f"archive_commit={archive_commit}",
+                    f"c001_ate_cells={frozen_proj['coverage']['c001_ate_cells']}",
+                    "current_candidate_authorization=not-assessed",
+                ],
+                scope="Frozen C001 ATE_LOOK_1 (7 cells) & 7 obligation certificates",
+                checker="frozen_projection",
+                recorded_verdict=None,
+                applicability=Applicability.HISTORICAL,
+                provenance=Provenance.VERIFIED,
+                correspondence_gaps=["compiled_release_evidence.json (2024813B) & raw/obligations not fetched; current_candidate_authorization=not-assessed; aggregate card"],
+                timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
+            )
+            if cfg.pr149_archive_path and cfg.pr149_archive_path.exists():
+                pr_raw, pr_trunc, pr_err = _read_bytes_bounded(cfg.pr149_archive_path, cfg.pr149_archive_path.parent)
+                if pr_raw is not None and not pr_trunc:
+                    pr_sha = hashlib.sha256(pr_raw).hexdigest()
+                    pr_d, pr_n = store.put(f"pr149-captures-{pr_sha[:12]}", pr_raw)
+                    frozen_merged["frozen-pr149-captures"] = EvidenceRecord(
+                        evidence_id="frozen-pr149-captures",
+                        namespace="frozen_archive",
+                        lane=EvidenceLane.IMPL_CORRESPONDENCE,
+                        repository=repo_name,
+                        owner="srif-frozen-archive",
+                        sha256=pr_d,
+                        byte_length=pr_n,
+                        source_path=str(cfg.pr149_archive_path),
+                        tested_sha="b82f59e99ab552ab4d70f53de89e17a27071f15a",
+                        assumptions=[f"archive_commit={archive_commit}", "source_reported_pr149_archive=true"],
+                        scope="PR149 captures.tar.gz original archive bytes",
+                        checker="sha256-exact-bytes",
+                        recorded_verdict=None,
+                        applicability=Applicability.HISTORICAL,
+                        provenance=Provenance.VERIFIED,
+                        correspondence_gaps=["source-reported PR149 archive; no extraction/replay executed"],
+                        timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
+                    )
+                elif pr_err:
+                    frozen_reasons.append(pr_err)
+
+            evidence.extend(frozen_merged.values())
+            sources.append(
+                SourceStatus(
+                    namespace="frozen_archive",
+                    health=SourceHealth.OK,
+                    collection_at=now,
+                    source_at=None,
+                    record_count=len(frozen_merged),
+                )
+            )
+        except (frozen_importer.FrozenImportError, OSError, ValueError, json.JSONDecodeError) as exc:
+            frozen_reasons.append(str(exc))
+            _retain_unobserved(frozen_merged, prior_frozen, frozen_reasons, "Frozen archive")
+            evidence.extend(frozen_merged.values())
+            sources.append(
+                SourceStatus(
+                    namespace="frozen_archive",
+                    health=SourceHealth.PARTIAL if frozen_merged else SourceHealth.UNAVAILABLE,
+                    collection_at=now,
+                    reason="; ".join(frozen_reasons),
+                    record_count=len(frozen_merged),
+                )
+            )
+    else:
+        _retain_unobserved(frozen_merged, prior_frozen, frozen_reasons, "Frozen archive")
+        evidence.extend(frozen_merged.values())
+        sources.append(
+            SourceStatus(
+                namespace="frozen_archive",
+                health=SourceHealth.PARTIAL if frozen_merged else SourceHealth.UNAVAILABLE,
+                collection_at=now,
+                reason="frozen_inventory_path/frozen_git_dir/frozen_state_dir not configured",
+                record_count=len(frozen_merged),
+            )
+        )
+
+    if frozen_proj is not None:
+        cov_meta = frozen_proj["coverage"]
+        coverage.extend(
+            [
+                SourceCoverage(family="rc_baseline", observed=1, handled=1, skipped=0, inaccessible=0),
+                SourceCoverage(family="pr149_report", observed=1, handled=1, skipped=0, inaccessible=0),
+                SourceCoverage(family="fixed_camera_ref", observed=cov_meta["fixed_camera_arm_records"], handled=cov_meta["fixed_camera_arm_records"], skipped=0, inaccessible=0),
+                SourceCoverage(family="model_profile_ab", observed=cov_meta["model_profile_ab_sequence_records"], handled=cov_meta["model_profile_ab_sequence_records"], skipped=0, inaccessible=0),
+                SourceCoverage(family="loop_evidence", observed=1, handled=1, skipped=0, inaccessible=0),
+                SourceCoverage(family="c000_architecture", observed=cov_meta["c000_job_ate_records"], handled=cov_meta["c000_job_ate_records"], skipped=0, inaccessible=0),
+                SourceCoverage(family="c001_frozen_cells", observed=cov_meta["c001_ate_cells"], handled=cov_meta["c001_ate_cells"], skipped=0, inaccessible=0),
+            ]
+        )
+    else:
+        for fam, rel_path in (
+            ("c000_architecture", "md/c000"),
+            ("loop_evidence", "md/loop"),
+            ("rc_baseline", "formal/rc/baseline/manifest.json"),
+            ("pr149_report", "formal/rc/pr149/REPORT.md"),
+            ("fixed_camera_ref", "formal/rc/fixed_camera/reference-report.json"),
+        ):
+            probe = cfg.srif_vio_checkout / rel_path
+            if not probe.exists():
+                coverage.append(SourceCoverage(family=fam, observed=0, handled=0, retained=len(frozen_merged), skipped=0, failed=1 if frozen_reasons else 0, inaccessible=1, note=frozen_reasons[0] if frozen_reasons else "absent on current srif_vio_checkout"))
+
+    # 5e. Passive 83-file extras verification receipt (80 verified, 3 absent runtime templates)
+    if cfg.frozen_extras_receipt_path and cfg.frozen_extras_receipt_path.exists():
+        ex_obj, ex_raw, ex_trunc, ex_err = _read_json_object_bounded(
+            cfg.frozen_extras_receipt_path, cfg.frozen_extras_receipt_path.parent
+        )
+        if ex_obj is not None and ex_raw is not None and not ex_trunc:
+            ex_sha = hashlib.sha256(ex_raw).hexdigest()
+            ex_d, ex_n = store.put(f"frozen-extras-receipt-{ex_sha[:12]}", ex_raw)
+            arts = ex_obj.get("artifacts", []) if isinstance(ex_obj.get("artifacts"), list) else []
+            ex_obs = int(ex_obj.get("expected_count") or len(arts))
+            ex_verified = sum(1 for a in arts if isinstance(a, dict) and a.get("verified") is True)
+            ex_missing = sum(1 for a in arts if isinstance(a, dict) and a.get("verified") is not True)
+            evidence.append(
+                EvidenceRecord(
+                    evidence_id="frozen-extras-83",
+                    namespace="frozen_extras",
+                    lane=EvidenceLane.NUMERICAL_VERIFICATION,
+                    repository=repo_name,
+                    owner="srif-frozen-extras",
+                    sha256=ex_d,
+                    byte_length=ex_n,
+                    source_path=str(cfg.frozen_extras_receipt_path),
+                    tested_sha=str(ex_obj.get("source_ref") or ""),
+                    assumptions=[
+                        f"expected_count={ex_obs}",
+                        f"verified_count={ex_verified}",
+                        f"missing_count={ex_missing}",
+                    ],
+                    scope="Frozen 83-file passive extras verification receipt (14 C001 Git raw, 49 obligation leaves, 16 C000 manifests, 1 compiled, 3 absent runtime templates)",
+                    checker="passive_extras",
+                    recorded_verdict=None,
+                    applicability=Applicability.HISTORICAL,
+                    provenance=Provenance.VERIFIED,
+                    correspondence_gaps=[
+                        "3 runtime templates absent at fleet/test/c001_{ate_hash_look1,ate_look2,serialized_timing_look1}.json"
+                    ],
+                    timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
+                )
+            )
+            sources.append(
+                SourceStatus(
+                    namespace="frozen_extras",
+                    health=SourceHealth.PARTIAL if ex_missing else SourceHealth.OK,
+                    collection_at=now,
+                    source_at=None,
+                    reason=f"{ex_missing} runtime templates absent" if ex_missing else None,
+                    record_count=1,
+                )
+            )
+            coverage.append(
+                SourceCoverage(
+                    family="frozen_extras",
+                    observed=ex_obs,
+                    handled=ex_verified,
+                    skipped=0,
+                    inaccessible=ex_missing,
+                    note="3 runtime templates absent at fleet/test/c001_*",
+                )
+            )
+        else:
+            sources.append(
+                SourceStatus(
+                    namespace="frozen_extras",
+                    health=SourceHealth.TRUNCATED if ex_trunc else SourceHealth.UNAVAILABLE,
+                    collection_at=now,
+                    reason=ex_err or "unreadable frozen_extras receipt",
+                    record_count=0,
+                )
+            )
+            coverage.append(SourceCoverage(family="frozen_extras", observed=0, handled=0, skipped=0, inaccessible=1))
 
     # 6. Four independent lane assessments (per evidence/claim/revision)
     for lane in EvidenceLane:

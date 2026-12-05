@@ -13,6 +13,8 @@ ALLOWED_ROUTES: dict[str, tuple[str, str]] = {
     "/snapshot.json": ("snapshot.json", "application/json; charset=utf-8"),
     "/status.json": ("status.json", "application/json; charset=utf-8"),
     "/healthz": ("status.json", "application/json; charset=utf-8"),
+    "/frozen-projection.json": ("frozen-projection.json", "application/json; charset=utf-8"),
+    "/frozen-receipt.json": ("frozen-receipt.json", "application/json; charset=utf-8"),
 }
 
 SECURITY_HEADERS = {

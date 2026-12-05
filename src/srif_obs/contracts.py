@@ -204,6 +204,8 @@ class SourceCoverage:
     skipped: int
     inaccessible: int
     note: str | None = None
+    retained: int = 0
+    failed: int = 0
 
 
 @dataclass(frozen=True)

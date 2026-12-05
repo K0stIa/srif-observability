@@ -32,7 +32,140 @@ def _safe_url(url: str | None) -> str | None:
     return None
 
 
-def render_dashboard_html(snapshot_dict: dict[str, Any], status_dict: dict[str, Any] | None = None) -> str:
+def _render_frozen_drilldown(frozen_projection: dict[str, Any] | None) -> str:
+    if not frozen_projection:
+        return ""
+    fams = frozen_projection.get("families", {})
+    cov = frozen_projection.get("coverage", {})
+    fixed = fams.get("fixed_camera", {})
+    model_ab = fams.get("model_profile_ab", {})
+    c000 = fams.get("c000", {})
+    c001 = fams.get("c001", {})
+
+    fixed_rows: list[str] = []
+    for rep in fixed.get("replays", []):
+        r_idx = rep.get("replay_index")
+        bind = rep.get("binding", {}).get("values", {})
+        b_sha = str(bind.get("base_sha") or "")[:10]
+        h_sha = str(bind.get("head_sha") or "")[:10]
+        for sp in rep.get("sequence_pairs", []):
+            seq = sp.get("sequence")
+            loc = sp.get("sequence_locator", {}).get("json_pointer", "")
+            for arm_entry in sp.get("arms", []):
+                arm = arm_entry.get("arm")
+                obs = arm_entry.get("observations", {}).get("values", {})
+                m = obs.get("metrics", {})
+                fixed_rows.append(
+                    "<tr>"
+                    f"<td><code>R{r_idx}</code></td>"
+                    f"<td><code>{_esc(seq)}</code></td>"
+                    f"<td><code>{_esc(arm)}</code></td>"
+                    f"<td><code>{_esc(m.get('ate_m'))}</code></td>"
+                    f"<td><code>{_esc(m.get('rpe_m'))}</code></td>"
+                    f"<td><code>{_esc(m.get('rpe_deg'))}</code></td>"
+                    f"<td><code>{_esc(obs.get('initialization_latency_s'))}</code></td>"
+                    f"<td><code>{_esc(obs.get('missing_ticks'))}</code></td>"
+                    f"<td><code>{_esc(b_sha)}..{_esc(h_sha)}</code></td>"
+                    f"<td><code>{_esc(loc)}</code></td>"
+                    "</tr>"
+                )
+
+    ab_rows: list[str] = []
+    ab_bind = model_ab.get("binding", {}).get("values", {})
+    ab_srif = ((ab_bind.get("build") or {}).get("package_revisions") or {}).get("srif_vio", "")
+    for res in model_ab.get("results", []):
+        val = res.get("value", {})
+        m = val.get("metrics", {})
+        ab_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(val.get('sequence'))}</code></td>"
+            f"<td><code>{_esc(m.get('ate_m') or m.get('se3_ate_m'))}</code></td>"
+            f"<td><code>{_esc(m.get('yaw_ate_deg'))}</code></td>"
+            f"<td><code>{_esc(m.get('rpe_1s_m') or m.get('rpe_m'))}</code></td>"
+            f"<td><code>{_esc(str(ab_srif)[:12])}</code></td>"
+            f"<td><code>{_esc(res.get('json_pointer'))}</code></td>"
+            "</tr>"
+        )
+
+    c000_rows: list[str] = []
+    for batch in c000.get("batches", []):
+        bid = batch.get("binding", {}).get("values", {}).get("batch_id")
+        for job in batch.get("jobs", []):
+            jv = job.get("values", {})
+            meta = jv.get("meta", {})
+            ate = jv.get("ate", {})
+            c000_rows.append(
+                "<tr>"
+                f"<td><code>{_esc(bid)}</code></td>"
+                f"<td><code>{_esc(jv.get('job_id'))}</code></td>"
+                f"<td><code>{_esc(jv.get('source_variant'))}</code></td>"
+                f"<td><code>{_esc(meta.get('seq'))}</code></td>"
+                f"<td><code>{_esc(jv.get('success'))}</code></td>"
+                f"<td><code>{_esc(ate.get('rmse'))}</code></td>"
+                f"<td><code>{_esc(ate.get('matched'))}/{_esc(ate.get('total'))}</code></td>"
+                f"<td><code>{_esc(job.get('json_pointer'))}</code></td>"
+                "</tr>"
+            )
+
+    c001_rows: list[str] = []
+    for cell in c001.get("cells", []):
+        ev = cell.get("reported_evaluation", {})
+        val = ev.get("value", {})
+        c001_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(val.get('cell'))}</code></td>"
+            f"<td><code>{_esc(cell.get('precision_label'))}</code></td>"
+            f"<td><code>{_esc(val.get('candidate_mean'))}</code></td>"
+            f"<td><code>{_esc(val.get('comparator_mean'))}</code></td>"
+            f"<td><code>{_esc(val.get('difference_candidate_minus_comparator'))}</code></td>"
+            f"<td><code>[{_esc(val.get('lower_confidence_bound'))}, {_esc(val.get('upper_confidence_bound'))}]</code></td>"
+            f"<td><code>{_esc(ev.get('json_pointer'))}</code></td>"
+            "</tr>"
+        )
+
+    return f"""
+  <h2>Frozen 33-File Archive Drilldown</h2>
+  <p class="muted">
+    Full JSON: <a href="/frozen-projection.json">/frozen-projection.json</a> |
+    <a href="/frozen-receipt.json">/frozen-receipt.json</a> |
+    Identities: <code>{_esc(cov.get('artifact_identities'))}</code> |
+    Fixed-Camera Arms: <code>{len(fixed_rows)}</code> |
+    Model-AB Sequences: <code>{len(ab_rows)}</code> |
+    C000 Jobs: <code>{len(c000_rows)}</code> |
+    C001 Cells: <code>{len(c001_rows)}</code>
+  </p>
+
+  <h3>Fixed-Camera EuRoC Reference ({len(fixed_rows)} Arm Measurements)</h3>
+  <table>
+    <thead><tr><th>Replay</th><th>Seq</th><th>Arm</th><th>ATE (m)</th><th>RPE (m)</th><th>RPE (deg)</th><th>Init (s)</th><th>Missing</th><th>Base..Head</th><th>Locator</th></tr></thead>
+    <tbody>{''.join(fixed_rows)}</tbody>
+  </table>
+
+  <h3>Model-Profile-AB ({len(ab_rows)} Sequences; Separate Profile)</h3>
+  <table>
+    <thead><tr><th>Sequence</th><th>ATE (m)</th><th>Yaw ATE (deg)</th><th>1s RPE (m)</th><th>srif_vio SHA</th><th>Locator</th></tr></thead>
+    <tbody>{''.join(ab_rows)}</tbody>
+  </table>
+
+  <h3>C001 ATE_LOOK_1 ({len(c001_rows)} Cells; authorization=not-assessed)</h3>
+  <table>
+    <thead><tr><th>Cell</th><th>Precision</th><th>Candidate</th><th>Comparator</th><th>Diff</th><th>Bounds</th><th>Locator</th></tr></thead>
+    <tbody>{''.join(c001_rows)}</tbody>
+  </table>
+
+  <h3>C000 Compiled Evidence ({len(c000_rows)} Jobs; C000_REPLAY_ONLY, authorizing=False)</h3>
+  <table>
+    <thead><tr><th>Batch</th><th>Job ID</th><th>Variant</th><th>Seq</th><th>Success</th><th>ATE RMSE</th><th>Matched/Total</th><th>Locator</th></tr></thead>
+    <tbody>{''.join(c000_rows)}</tbody>
+  </table>
+"""
+
+
+def render_dashboard_html(
+    snapshot_dict: dict[str, Any],
+    status_dict: dict[str, Any] | None = None,
+    frozen_projection: dict[str, Any] | None = None,
+) -> str:
     """Render static HTML for SRIF Home from a snapshot dictionary."""
     profile = snapshot_dict.get("profile", {})
     sources = snapshot_dict.get("sources", [])
@@ -218,6 +351,7 @@ def render_dashboard_html(snapshot_dict: dict[str, Any], status_dict: dict[str, 
     <thead><tr><th>Namespace</th><th>Health</th><th>Records</th><th>Source Timestamp</th><th>Reason</th></tr></thead>
     <tbody>{''.join(source_rows)}</tbody>
   </table>
+  {_render_frozen_drilldown(frozen_projection)}
 </div>
 </body>
 </html>

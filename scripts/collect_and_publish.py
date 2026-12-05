@@ -41,6 +41,11 @@ def main() -> int:
         qa_consume_path=Path(raw_cfg["qa_consume_path"]) if raw_cfg.get("qa_consume_path") else None,
         qa_consume_git_blob=raw_cfg.get("qa_consume_git_blob"),
         c001_freeze_dir=Path(raw_cfg["c001_freeze_dir"]) if raw_cfg.get("c001_freeze_dir") else None,
+        frozen_inventory_path=Path(raw_cfg["frozen_inventory_path"]) if raw_cfg.get("frozen_inventory_path") else None,
+        frozen_git_dir=Path(raw_cfg["frozen_git_dir"]) if raw_cfg.get("frozen_git_dir") else None,
+        frozen_state_dir=Path(raw_cfg["frozen_state_dir"]) if raw_cfg.get("frozen_state_dir") else None,
+        frozen_extras_receipt_path=Path(raw_cfg["frozen_extras_receipt_path"]) if raw_cfg.get("frozen_extras_receipt_path") else None,
+        pr149_archive_path=Path(raw_cfg["pr149_archive_path"]) if raw_cfg.get("pr149_archive_path") else None,
     )
 
     publisher = SnapshotPublisher(args.publish_dir)
@@ -53,7 +58,27 @@ def main() -> int:
 
     try:
         snapshot = collect_snapshot(cfg, previous_snapshot=prev_snap)
-        html_out = render_dashboard_html(snapshot.to_dict(), {"ok": True})
+        frozen_proj = None
+        if cfg.frozen_state_dir:
+            gen_path = cfg.frozen_state_dir / "generation.json"
+            if gen_path.exists():
+                gen_doc = json.loads(gen_path.read_text(encoding="utf-8"))
+                frozen_proj = gen_doc.get("projection")
+                frozen_rec = gen_doc.get("receipt")
+                if isinstance(frozen_proj, dict) and isinstance(frozen_rec, dict):
+                    from srif_obs.frozen_importer import _atomic_write_bytes
+                    args.publish_dir.mkdir(parents=True, exist_ok=True)
+                    _atomic_write_bytes(
+                        args.publish_dir / "frozen-projection.json",
+                        (json.dumps(frozen_proj, indent=2) + "\n").encode("utf-8"),
+                        mode=0o644,
+                    )
+                    _atomic_write_bytes(
+                        args.publish_dir / "frozen-receipt.json",
+                        (json.dumps(frozen_rec, indent=2) + "\n").encode("utf-8"),
+                        mode=0o644,
+                    )
+        html_out = render_dashboard_html(snapshot.to_dict(), {"ok": True}, frozen_projection=frozen_proj)
         publisher.publish_success(snapshot, html_out)
     except Exception as exc:
         publisher.publish_failure(utc_now_iso(), f"{type(exc).__name__}: {exc}")

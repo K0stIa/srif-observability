@@ -46,6 +46,7 @@ def main() -> int:
         frozen_state_dir=Path(raw_cfg["frozen_state_dir"]) if raw_cfg.get("frozen_state_dir") else None,
         frozen_extras_receipt_path=Path(raw_cfg["frozen_extras_receipt_path"]) if raw_cfg.get("frozen_extras_receipt_path") else None,
         pr149_archive_path=Path(raw_cfg["pr149_archive_path"]) if raw_cfg.get("pr149_archive_path") else None,
+        native_sessions_dir=Path(raw_cfg["native_sessions_dir"]) if raw_cfg.get("native_sessions_dir") else None,
     )
 
     publisher = SnapshotPublisher(args.publish_dir)

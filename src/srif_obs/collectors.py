@@ -326,6 +326,7 @@ class CollectorConfig:
     frozen_state_dir: Path | None = None
     frozen_extras_receipt_path: Path | None = None
     pr149_archive_path: Path | None = None
+    native_sessions_dir: Path | None = None
     max_evidence_bytes: int = DEFAULT_MAX_EVIDENCE_BYTES
 
 
@@ -1495,7 +1496,68 @@ def collect_snapshot(
         )
         coverage.append(SourceCoverage(family="ecc_scoped", observed=0, handled=len(prior_ecc), skipped=0, inaccessible=1))
 
-    # 8. Nasiko telemetry status
+    # 8. Nasiko telemetry status & root-supplied native session-binding sidecars (codex-rollout-adapter)
+    native_obs = native_handled = native_skipped = native_inacc = 0
+    if cfg.native_sessions_dir and cfg.native_sessions_dir.exists():
+        sidecar_files = sorted(cfg.native_sessions_dir.glob("*.json"))[:20]
+        for sc_path in sidecar_files:
+            native_obs += 1
+            sc, _, sc_trunc, sc_err = _read_json_object_bounded(sc_path, cfg.native_sessions_dir)
+            if sc is None or sc_trunc:
+                native_skipped += 1
+                continue
+            sid = str(sc.get("session_id") or sc.get("source_session_id") or sc_path.stem)
+            skind = str(sc.get("source_kind") or "codex-rollout-adapter")
+            ext_task = sc.get("task_id")
+            t_domain = sc.get("task_domain")
+            canon_vio = sc.get("canonical_vio_task_id")
+            outcome = str(sc.get("outcome") or sc.get("execution") or "").lower()
+            if outcome in ("complete", "completed"):
+                ex_st = ExecutionStatus.COMPLETED
+            elif outcome == "failed":
+                ex_st = ExecutionStatus.FAILED
+            else:
+                ex_st = ExecutionStatus.UNKNOWN
+            usage_str = sc.get("usage") if sc.get("usage") is not None else "unknown"
+            note_parts = [f"task={ext_task}" if ext_task else "task=null"]
+            if t_domain:
+                note_parts.append(f"domain={t_domain}")
+            note_parts.append(f"canonical_vio_task_id={canon_vio if canon_vio is not None else 'null'}")
+            note_parts.append(f"usage={usage_str}")
+            sessions.append(
+                SessionObservation(
+                    session_id=sid,
+                    namespace="nasiko_srif",
+                    source_kind=skind,
+                    repository=str(sc.get("repository") or repo_name),
+                    task_id=str(canon_vio) if canon_vio is not None else None,
+                    worktree=sc.get("repo_root"),
+                    sha=sc.get("head_after") or sc.get("candidate_sha") or sc.get("head_before"),
+                    linked=False,
+                    execution=ex_st,
+                    provenance=Provenance.VERIFIED,
+                    timestamps=Timestamps(
+                        collection_at=now,
+                        source_at=sc.get("started_at"),
+                        execution_at=sc.get("ended_at"),
+                    ),
+                    link_reason="no inferred canonical VIO task join" if canon_vio is None else None,
+                    note="; ".join(note_parts),
+                )
+            )
+            native_handled += 1
+    elif cfg.native_sessions_dir is not None:
+        native_inacc = 1
+    coverage.append(
+        SourceCoverage(
+            family="native_sessions",
+            observed=native_obs,
+            handled=native_handled,
+            skipped=native_skipped,
+            inaccessible=native_inacc,
+        )
+    )
+
     if cfg.nasiko_status_path and cfg.nasiko_status_path.exists():
         n_data, _, n_trunc, n_err = _read_json_object_bounded(
             cfg.nasiko_status_path, cfg.nasiko_status_path.parent

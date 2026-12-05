@@ -220,13 +220,16 @@ def render_dashboard_html(
 
     session_rows = []
     for s in sessions:
+        ts = s.get("timestamps") or {}
+        ts_str = f"start={ts.get('source_at') or 'null'}, end={ts.get('execution_at') or 'null'}"
+        note_text = s.get("note") or s.get("link_reason") or "-"
         session_rows.append(
             "<tr>"
             f"<td><code>{_esc(s.get('session_id'))}</code></td>"
-            f"<td>{_esc(s.get('source_kind'))}</td>"
+            f"<td><code>{_esc(s.get('source_kind'))}</code></td>"
             f"<td>{_esc('linked: ' + str(s.get('task_id')) if s.get('linked') else 'unlinked')}</td>"
             f"<td><span class=\"pill {_esc(s.get('execution'))}\">{_esc(s.get('execution'))}</span></td>"
-            f"<td>{_esc(s.get('note') or s.get('link_reason') or '-')}</td>"
+            f"<td>{_esc(note_text)} <span class=\"muted\">({ _esc(ts_str) })</span></td>"
             "</tr>"
         )
     if not session_rows:

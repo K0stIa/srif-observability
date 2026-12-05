@@ -666,3 +666,49 @@ class TestCollectorNegativeControls(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0)
         self.assertIn("--enqueue", proc.stdout)
+
+    def test_native_session_sidecar_codex_rollout_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ns_dir = tmp / "native_sessions"
+            ns_dir.mkdir()
+            (ns_dir / "sess1.json").write_text(
+                json.dumps({
+                    "session_id": "codex:01a2487d-caaf-78d3-879b-b013cbd68e11",
+                    "source_kind": "codex-rollout-adapter",
+                    "task_id": "WOR-256",
+                    "task_domain": "linear-infrastructure",
+                    "canonical_vio_task_id": None,
+                    "outcome": "complete",
+                    "started_at": "2026-12-05T23:15:32Z",
+                    "ended_at": "2026-12-05T23:17:49Z",
+                }),
+                encoding="utf-8",
+            )
+            base = self._base_cfg(tmp)
+            cfg = CollectorConfig(
+                repo_root=base.repo_root,
+                srif_vio_checkout=base.srif_vio_checkout,
+                rc003_accept_dir=base.rc003_accept_dir,
+                qa_profile_path=base.qa_profile_path,
+                qa_admission_live_path=base.qa_admission_live_path,
+                qa_results_dir=base.qa_results_dir,
+                srif_fleet_dir=base.srif_fleet_dir,
+                lean_replay_dir=base.lean_replay_dir,
+                ecc_db_path=base.ecc_db_path,
+                nasiko_status_path=base.nasiko_status_path,
+                evidence_dir=base.evidence_dir,
+                links=base.links,
+                native_sessions_dir=ns_dir,
+            )
+            snap = collect_snapshot(cfg)
+            self.assertEqual(len(snap.sessions), 1)
+            s = snap.sessions[0]
+            self.assertEqual(s.source_kind, "codex-rollout-adapter")
+            self.assertIsNone(s.task_id)
+            self.assertFalse(s.linked)
+            self.assertIn("WOR-256", s.note or "")
+            self.assertIn("linear-infrastructure", s.note or "")
+            self.assertIn("usage=unknown", s.note or "")
+            self.assertEqual(s.timestamps.source_at, "2026-12-05T23:15:32Z")
+            self.assertEqual(s.timestamps.execution_at, "2026-12-05T23:17:49Z")

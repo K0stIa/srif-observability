@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Collect read-only observations and atomically publish snapshot + static HTML."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from srif_obs.collectors import CollectorConfig, collect_snapshot, utc_now_iso
+from srif_obs.dashboard import render_dashboard_html
+from srif_obs.publisher import SnapshotPublisher
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Collect and publish SRIF observability snapshot")
+    parser.add_argument("--config", type=Path, required=True, help="Path to private host config JSON")
+    parser.add_argument("--publish-dir", type=Path, required=True, help="Output dir for snapshot.json/index.html/status.json")
+    parser.add_argument("--serve", action="store_true", help="Run strict read-only HTTP server after publishing")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=18443)
+    args = parser.parse_args()
+
+    raw_cfg = json.loads(args.config.read_text(encoding="utf-8"))
+    cfg = CollectorConfig(
+        repo_root=Path(raw_cfg["repo_root"]),
+        srif_vio_checkout=Path(raw_cfg["srif_vio_checkout"]),
+        rc003_accept_dir=Path(raw_cfg["rc003_accept_dir"]),
+        qa_profile_path=Path(raw_cfg["qa_profile_path"]),
+        qa_admission_live_path=Path(raw_cfg["qa_admission_live_path"]),
+        qa_results_dir=Path(raw_cfg["qa_results_dir"]),
+        srif_fleet_dir=Path(raw_cfg["srif_fleet_dir"]),
+        lean_replay_dir=Path(raw_cfg["lean_replay_dir"]),
+        ecc_db_path=Path(raw_cfg["ecc_db_path"]),
+        nasiko_status_path=Path(raw_cfg["nasiko_status_path"]) if raw_cfg.get("nasiko_status_path") else None,
+        evidence_dir=Path(raw_cfg["evidence_dir"]),
+        links=dict(raw_cfg.get("links", {})),
+        board_facts_path=Path(raw_cfg["board_facts_path"]) if raw_cfg.get("board_facts_path") else None,
+        ecc_linkage_path=Path(raw_cfg["ecc_linkage_path"]) if raw_cfg.get("ecc_linkage_path") else None,
+    )
+
+    publisher = SnapshotPublisher(args.publish_dir)
+    prev_snap = None
+    if publisher.snapshot_path.exists():
+        try:
+            prev_snap = json.loads(publisher.snapshot_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            prev_snap = None
+
+    try:
+        snapshot = collect_snapshot(cfg, previous_snapshot=prev_snap)
+        html_out = render_dashboard_html(snapshot.to_dict(), {"ok": True})
+        publisher.publish_success(snapshot, html_out)
+    except Exception as exc:
+        publisher.publish_failure(utc_now_iso(), f"{type(exc).__name__}: {exc}")
+        if not args.serve:
+            print(f"Collection failed (last good retained): {exc}", file=sys.stderr)
+            return 1
+
+    if args.serve:
+        from srif_obs.server import serve_forever
+        serve_forever(args.publish_dir, host=args.host, port=args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

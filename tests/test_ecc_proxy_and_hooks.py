@@ -1,0 +1,563 @@
+"""Tests for narrow ECC loopback proxy, SQLite WAL scoping, Nasiko hook guard, and collector negative controls."""
+
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+from srif_obs.collectors import CollectorConfig, collect_snapshot
+from srif_obs.contracts import EvidenceLane, ExecutionStatus, Provenance, SourceHealth
+from srif_obs.ecc_proxy import EccProxyConfig, is_allowed_path, make_proxy_handler
+from scripts.scope_ecc_db import scope_ecc_sqlite
+from scripts.nasiko_hook_guard import GuardPolicy, evaluate_hook_event
+
+
+class TestEccProxyAndHooks(unittest.TestCase):
+    def test_ecc_proxy_exact_routes_traversal_host_origin_and_head(self) -> None:
+        self.assertTrue(is_allowed_path("/"))
+        self.assertTrue(is_allowed_path("/assets/ecc-icon.svg"))
+        self.assertTrue(is_allowed_path("/api/health"))
+        self.assertTrue(is_allowed_path("/api/snapshot"))
+        self.assertFalse(is_allowed_path("/api/proximity"))
+        self.assertFalse(is_allowed_path("/api/control-plane"))
+        self.assertFalse(is_allowed_path("/assets/../api/control-plane"))
+        self.assertFalse(is_allowed_path("/assets/%2e%2e/api/control-plane"))
+        self.assertFalse(is_allowed_path("http://127.0.0.1:18455/api/snapshot"))
+
+        class FakeBackend(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/api/snapshot":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"sessions":[],"allowActions":false}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"allowActions":false}')
+
+        backend = ThreadingHTTPServer(("127.0.0.1", 0), FakeBackend)
+        bport = backend.server_address[1]
+        bt = threading.Thread(target=backend.serve_forever, daemon=True)
+        bt.start()
+
+        cfg = EccProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            backend_host="127.0.0.1",
+            backend_port=bport,
+            allowed_hosts=frozenset({"obs.example.ts.net:8445"}),
+            allowed_origins=frozenset({"https://obs.example.ts.net:8445"}),
+        )
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), make_proxy_handler(cfg))
+        pport = proxy.server_address[1]
+        pt = threading.Thread(target=proxy.serve_forever, daemon=True)
+        pt.start()
+
+        try:
+            conn = HTTPConnection("127.0.0.1", pport, timeout=3)
+            # Wrong Host -> 421
+            conn.request("GET", "/api/snapshot", headers={"Host": "evil.example:8445"})
+            r_host = conn.getresponse()
+            self.assertEqual(r_host.status, 421)
+            r_host.read()
+
+            # Wrong Origin -> 403
+            conn.request(
+                "GET",
+                "/api/snapshot",
+                headers={"Host": "obs.example.ts.net:8445", "Origin": "https://evil.example"},
+            )
+            r_orig = conn.getresponse()
+            self.assertEqual(r_orig.status, 403)
+            r_orig.read()
+
+            # Encoded and direct traversal -> 403
+            for bad_path in ("/assets/../api/control-plane", "/assets/%2e%2e/api/control-plane", "/api/proximity"):
+                conn.request("GET", bad_path, headers={"Host": "obs.example.ts.net:8445"})
+                r_bad = conn.getresponse()
+                self.assertEqual(r_bad.status, 403)
+                r_bad.read()
+
+            # POST -> 405
+            conn.request("POST", "/api/snapshot", headers={"Host": "obs.example.ts.net:8445"})
+            r_post = conn.getresponse()
+            self.assertEqual(r_post.status, 405)
+            r_post.read()
+
+            # Valid GET /api/snapshot -> 200
+            conn.request(
+                "GET",
+                "/api/snapshot",
+                headers={
+                    "Host": "obs.example.ts.net:8445",
+                    "Origin": "https://obs.example.ts.net:8445",
+                },
+            )
+            r_ok = conn.getresponse()
+            self.assertEqual(r_ok.status, 200)
+            self.assertIn(b"allowActions", r_ok.read())
+
+            # HEAD /api/snapshot -> 200 with empty body via backend GET
+            conn.request(
+                "HEAD",
+                "/api/snapshot",
+                headers={"Host": "obs.example.ts.net:8445"},
+            )
+            r_head = conn.getresponse()
+            self.assertEqual(r_head.status, 200)
+            self.assertEqual(r_head.read(), b"")
+            conn.close()
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            backend.shutdown()
+            backend.server_close()
+
+    def test_scope_ecc2_sqlite_wal_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            src = tmp_path / "live.db"
+            dst = tmp_path / "scoped.db"
+            conn = sqlite3.connect(str(src))
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, task TEXT, project TEXT, harness TEXT, "
+                "working_dir TEXT, state TEXT, worktree_path TEXT, worktree_branch TEXT, "
+                "created_at TEXT, updated_at TEXT, last_heartbeat_at TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO sessions VALUES ('s1', 'pr-123', 'srif_vio', 'codex', '/srv/example/srif_vio', "
+                "'active', '/tmp/wt1', 'feat/x', '2026-12-05T18:00:00Z', '2026-12-05T19:00:00Z', '2026-12-05T19:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO sessions VALUES ('s2', 'unrelated', 'other', 'claude', '/tmp/other', "
+                "'completed', NULL, NULL, '2026-12-05T18:00:00Z', '2026-12-05T19:00:00Z', '2026-12-05T19:00:00Z')"
+            )
+            conn.commit()
+            conn.close()
+
+            kept = scope_ecc_sqlite(src, dst, ["srif_vio"])
+            self.assertEqual(kept, 1)
+            out_conn = sqlite3.connect(str(dst))
+            rows = out_conn.execute("SELECT id FROM sessions").fetchall()
+            out_conn.close()
+            self.assertEqual(rows, [("s1",)])
+
+    def test_nasiko_hook_guard_rollout_meta_timestamps_and_turn_events(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            repo = tmp_path / "srif_vio"
+            repo.mkdir()
+            subprocess.check_call(["git", "-C", str(repo), "init", "-q"])
+            subprocess.check_call(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/K0stIa/srif_vio.git"])
+            common_dir = (repo / ".git").resolve()
+
+            foreign = tmp_path / "other_repo"
+            foreign.mkdir()
+            subprocess.check_call(["git", "-C", str(foreign), "init", "-q"])
+            # Foreign host with same owner/repo must be rejected
+            subprocess.check_call(["git", "-C", str(foreign), "remote", "add", "origin", "https://example.invalid/K0stIa/srif_vio.git"])
+
+            sessions_dir = tmp_path / "codex_sessions"
+            sessions_dir.mkdir()
+            rollout_ok = sessions_dir / "rollout-1.jsonl"
+            rollout_ok.write_text(
+                json.dumps({
+                    "type": "session_meta",
+                    "payload": {"id": "sess-1", "cwd": str(repo), "timestamp": "2026-12-05T19:05:00+02:00"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            rollout_pre = sessions_dir / "rollout-pre.jsonl"
+            rollout_pre.write_text(
+                json.dumps({
+                    "type": "session_meta",
+                    "payload": {"id": "sess-pre", "cwd": str(repo), "timestamp": "2026-12-05T19:30:00+03:00"},  # 16:30Z < 17:00Z!
+                }) + "\n",
+                encoding="utf-8",
+            )
+            rollout_foreign = sessions_dir / "rollout-foreign.jsonl"
+            rollout_foreign.write_text(
+                json.dumps({
+                    "type": "session_meta",
+                    "payload": {"id": "sess-f", "cwd": str(foreign), "timestamp": "2026-12-05T19:05:00Z"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            stub_log = tmp_path / "stub_calls.jsonl"
+            stub_cli = tmp_path / "stub_nasiko.py"
+            stub_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"with open({str(stub_log)!r}, 'ab') as f:\n"
+                "    f.write(sys.stdin.buffer.read() + b'\\n---END---\\n')\n",
+                encoding="utf-8",
+            )
+            stub_cli.chmod(0o755)
+
+            policy = GuardPolicy(
+                allowed_roots=(repo,),
+                allowed_common_dirs=(common_dir,),
+                allowed_origins=("https://github.com/K0stIa/srif_vio.git",),
+                allowed_transcript_roots=(sessions_dir,),
+                watermark_iso="2026-12-05T17:00:00Z",
+                nasiko_bin=stub_cli,
+                max_payload_bytes=4096,
+            )
+
+            # 1. Forged stdin session_meta pointing to repo, while actual rollout points to foreign -> REJECTED
+            forged_stdin = json.dumps({
+                "session_id": "sess-f",
+                "turn_id": "t1",
+                "hook_event_name": "UserPromptSubmit",
+                "transcript_path": str(rollout_foreign),
+                "session_meta": {"cwd": str(repo), "timestamp": "2026-12-05T19:05:00Z"},
+            }).encode()
+            ok_f, reason_f = evaluate_hook_event(forged_stdin, policy)
+            self.assertFalse(ok_f, reason_f)
+
+            # 1b. Direct foreign-host rollout -> REJECTED
+            foreign_direct = json.dumps({
+                "session_id": "sess-f",
+                "turn_id": "t1",
+                "hook_event_name": "UserPromptSubmit",
+                "transcript_path": str(rollout_foreign),
+            }).encode()
+            ok_fd, _ = evaluate_hook_event(foreign_direct, policy)
+            self.assertFalse(ok_fd)
+
+            # 2. Pre-watermark offset timestamp (19:30+03:00 == 16:30Z < 17:00Z) -> REJECTED
+            pre_stdin = json.dumps({
+                "session_id": "sess-pre",
+                "turn_id": "t1",
+                "hook_event_name": "UserPromptSubmit",
+                "transcript_path": str(rollout_pre),
+            }).encode()
+            ok_pre, _ = evaluate_hook_event(pre_stdin, policy)
+            self.assertFalse(ok_pre)
+
+            # 3. Overlarge stdin rejected
+            ok_big, _ = evaluate_hook_event(b"{" + b" " * 5000 + b"}", policy)
+            self.assertFalse(ok_big)
+
+            # 4. Malformed health.json must NOT prevent valid reporting; same turn events reach stub unchanged
+            cfg_file = tmp_path / "guard_cfg.json"
+            health_file = tmp_path / "health.json"
+            health_file.write_text("{corrupt-json", encoding="utf-8")
+            cfg_file.write_text(
+                json.dumps({
+                    "allowed_roots": [str(repo)],
+                    "allowed_common_dirs": [str(common_dir)],
+                    "allowed_origins": ["https://github.com/K0stIa/srif_vio.git"],
+                    "allowed_transcript_roots": [str(sessions_dir)],
+                    "watermark_iso": "2026-12-05T17:00:00Z",
+                    "nasiko_bin": str(stub_cli),
+                    "health_path": str(health_file),
+                    "max_payload_bytes": 4096,
+                }),
+                encoding="utf-8",
+            )
+            events = [
+                json.dumps({"session_id": "sess-1", "turn_id": "t1", "hook_event_name": "UserPromptSubmit", "transcript_path": str(rollout_ok)}).encode(),
+                json.dumps({"session_id": "sess-1", "turn_id": "t1", "hook_event_name": "PostToolUse", "tool_use_id": "tool-1", "transcript_path": str(rollout_ok)}).encode(),
+                json.dumps({"session_id": "sess-1", "turn_id": "t1", "hook_event_name": "PostToolUse", "tool_use_id": "tool-2", "transcript_path": str(rollout_ok)}).encode(),
+                json.dumps({"session_id": "sess-1", "turn_id": "t1", "hook_event_name": "Stop", "transcript_path": str(rollout_ok)}).encode(),
+            ]
+            for ev in events:
+                subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve().parents[1] / "scripts" / "nasiko_hook_guard.py"), "--config", str(cfg_file)],
+                    input=ev,
+                    check=True,
+                )
+            recorded = stub_log.read_bytes().split(b"\n---END---\n")[:-1]
+            self.assertEqual(recorded, events)
+
+
+class TestCollectorNegativeControls(unittest.TestCase):
+    def _base_cfg(self, tmp: Path) -> CollectorConfig:
+        rc_dir = tmp / "rc003"
+        rc_dir.mkdir(parents=True)
+        # Non-boolean string "false" must stay None with missing_reasons
+        (rc_dir / "gate-config.json").write_text(
+            json.dumps({"base_branch": "release-condidate", "merge_policy": {"allow_auto_on_production": "false"}}),
+            encoding="utf-8",
+        )
+        (rc_dir / "staged-manifest.json").write_text(json.dumps({"revision": "abc"}), encoding="utf-8")
+        qa_prof = tmp / "qa_profile.json"
+        qa_prof.write_text(json.dumps({"heads": {"123": "head123"}}), encoding="utf-8")
+        live = tmp / "live.json"
+        live.write_text("{}", encoding="utf-8")
+        qa_res = tmp / "qa_results"
+        qa_res.mkdir()
+        (qa_res / "progress.json").write_text("{}", encoding="utf-8")
+        fleet = tmp / "fleet"
+        (fleet / "audits" / "vio-formal-phase9").mkdir(parents=True)
+        (fleet / "qualifications" / "euroc-fej-20261114").mkdir(parents=True)
+        (fleet / "qualifications" / "euroc-fej-20261114" / "provenance.txt").write_text("x", encoding="utf-8")
+        lean = tmp / "lean"
+        lean.mkdir()
+        (lean / "release.json").write_text(json.dumps({"tag_name": "v4.19.0"}), encoding="utf-8")
+
+        return CollectorConfig(
+            repo_root=tmp,
+            srif_vio_checkout=tmp,
+            rc003_accept_dir=rc_dir,
+            qa_profile_path=qa_prof,
+            qa_admission_live_path=live,
+            qa_results_dir=qa_res,
+            srif_fleet_dir=fleet,
+            lean_replay_dir=lean,
+            ecc_db_path=tmp / "ecc.db",
+            nasiko_status_path=None,
+            evidence_dir=tmp / "evidence",
+            links={"nasiko": "https://example.invalid:8444"},
+        )
+
+    def test_qa_only_never_creates_canonical_task_and_non_bool_auto_stays_none(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = self._base_cfg(tmp)
+
+            foreign_dir = cfg.qa_results_dir / "job-foreign"
+            foreign_dir.mkdir()
+            (foreign_dir / "manifest.json").write_text(
+                json.dumps({"job_id": "job-foreign", "pr": 123, "repository": "evil/srif_vio", "head": "head123", "receipt_sha256": "deadbeef"}),
+                encoding="utf-8",
+            )
+
+            real_dir = cfg.qa_results_dir / "job-real"
+            real_dir.mkdir()
+            (real_dir / "evidence.tar").write_bytes(b"actual-bytes")
+            (real_dir / "manifest.json").write_text(
+                json.dumps({
+                    "schema": "srif-vio-qa-job-v1",
+                    "job_id": "job-real",
+                    "pr": 123,
+                    "repository": "K0stIa/srif_vio",
+                    "head": "head123",
+                    "receipt_sha256": "deadbeef",
+                    "evidence_sha256": "0" * 64,
+                }),
+                encoding="utf-8",
+            )
+
+            snap = collect_snapshot(cfg)
+            self.assertIsNone(snap.profile.allow_auto_on_production)
+            self.assertIn("allow_auto_on_production", snap.profile.missing_reasons)
+            self.assertEqual(snap.tasks, [])
+            self.assertEqual(len(snap.episodes), 1)
+            self.assertEqual(snap.episodes[0].episode_id, "ep-qa-manifest-job-real")
+            self.assertEqual(snap.episodes[0].execution, ExecutionStatus.UNKNOWN)
+            self.assertIsNone(snap.episodes[0].task_id)
+            self.assertEqual(snap.episodes[0].provenance, Provenance.CONFLICTING)
+            self.assertIsNone(snap.episodes[0].verdict)
+
+            math_assess = next(a for a in snap.assessments if a.lane == EvidenceLane.MATH_PROOF)
+            traj_assess = next(a for a in snap.assessments if a.lane == EvidenceLane.TRAJECTORY_QUALITY)
+            self.assertEqual(math_assess.provenance, Provenance.MISSING)
+            self.assertIsNone(math_assess.verdict)
+            self.assertEqual(traj_assess.provenance, Provenance.MISSING)
+            self.assertIsNone(traj_assess.verdict)
+
+    def test_ecc2_row_explicit_linkage_cached_board_21_truncation_and_idle_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = self._base_cfg(tmp)
+
+            board_path = tmp / "board.json"
+            board_path.write_text(
+                json.dumps({
+                    "tasks": [{
+                        "task_id": "pr-123",
+                        "repository": "K0stIa/srif_vio",
+                        "owner": "K0stIa",
+                        "canonical_state": "In Review",
+                        "tested_sha": "sha123",
+                        "current_sha": "sha123",
+                        "execution": "completed",
+                        "verified": True,
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            linkage_path = tmp / "ecc_linkage.json"
+            linkage_path.write_text(
+                json.dumps({
+                    "sess-1": {"repository": "K0stIa/srif_vio", "task_id": "pr-123", "sha": "sha123"},
+                }),
+                encoding="utf-8",
+            )
+
+            conn = sqlite3.connect(str(cfg.ecc_db_path))
+            conn.execute(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, task TEXT, project TEXT, harness TEXT, "
+                "working_dir TEXT, state TEXT, worktree_path TEXT, worktree_branch TEXT, "
+                "created_at TEXT, updated_at TEXT, last_heartbeat_at TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO sessions VALUES ('sess-1', 'fix PR 123', 'proj', 'codex', '/w', "
+                "'failed', '/wt', 'br', '2026-12-05T18:00:00Z', '2026-12-05T19:00:00Z', '2026-12-05T19:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO sessions VALUES ('sess-2', 'idle row', 'proj', 'codex', '/w', "
+                "'idle', NULL, NULL, '2026-12-05T18:00:00Z', '2026-12-05T18:59:00Z', '')"
+            )
+            for i in range(3, 22):
+                conn.execute(
+                    f"INSERT INTO sessions VALUES ('sess-{i}', 'row {i}', 'proj', 'codex', '/w', "
+                    "'unknown', NULL, NULL, '2026-12-05T18:00:00Z', '2026-12-05T18:00:00Z', '')"
+                )
+            conn.commit()
+            conn.close()
+
+            cfg2 = CollectorConfig(
+                **{**cfg.__dict__, "board_facts_path": board_path, "ecc_linkage_path": linkage_path}
+            )
+            snap1 = collect_snapshot(cfg2)
+            self.assertEqual(len(snap1.tasks), 1)
+            # Truthy verified flag without chain cannot promote to VERIFIED
+            self.assertEqual(snap1.tasks[0].provenance, Provenance.UNVERIFIED)
+            self.assertEqual(len(snap1.sessions), 20)
+            e_src1 = next(s for s in snap1.sources if s.namespace == "ecc_scoped")
+            self.assertEqual(e_src1.health, SourceHealth.TRUNCATED)
+            s1 = next(s for s in snap1.sessions if s.session_id == "sess-1")
+            s2 = next(s for s in snap1.sessions if s.session_id == "sess-2")
+            self.assertTrue(s1.linked)
+            self.assertEqual(s1.task_id, "pr-123")
+            self.assertEqual(s1.execution, ExecutionStatus.FAILED)
+            self.assertFalse(s2.linked)
+            self.assertEqual(s2.execution, ExecutionStatus.UNKNOWN)
+
+            # Remove board.json ONLY -> cached board tasks must hydrate so sess-1 STILL links to pr-123
+            board_path.unlink()
+            snap2 = collect_snapshot(cfg2, previous_snapshot=snap1.to_dict())
+            self.assertEqual(len(snap2.tasks), 1)
+            s1_cached = next(s for s in snap2.sessions if s.session_id == "sess-1")
+            self.assertTrue(s1_cached.linked)
+            self.assertEqual(s1_cached.task_id, "pr-123")
+            b_src = next(s for s in snap2.sources if s.namespace == "canonical_board")
+            self.assertEqual(b_src.health, SourceHealth.UNAVAILABLE)
+
+    def test_unobserved_retention_qa_timestamps_bounded_dirs_and_ecc_truncation_merge(self) -> None:
+        import os
+        import shutil
+        from unittest.mock import patch
+        from srif_obs.collectors import _bounded_dirs
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = self._base_cfg(tmp)
+
+            # (a) Healthy sibling + remove one job/receipt cleanly -> retained with original timestamps, PARTIAL
+            j1 = cfg.qa_results_dir / "job-1"
+            j2 = cfg.qa_results_dir / "job-2"
+            for jdir, jid in ((j1, "job-1"), (j2, "job-2")):
+                jdir.mkdir()
+                (jdir / "manifest.json").write_text(
+                    json.dumps({"schema": "srif-vio-qa-job-v1", "job_id": jid, "pr": 123, "repository": "K0stIa/srif_vio", "head": "head123"}),
+                    encoding="utf-8",
+                )
+            a1 = cfg.srif_fleet_dir / "audits" / "vio-formal-phase9" / "results"
+            a1.mkdir(parents=True, exist_ok=True)
+            (a1 / "proof_receipt.json").write_text(
+                json.dumps({"repository": "K0stIa/srif_vio", "receipt_verified": "false", "verdict": "VERIFIED"}),
+                encoding="utf-8",
+            )
+            q1 = cfg.srif_fleet_dir / "qualifications" / "euroc-fej-20261114"
+            (q1 / "result_manifest.json").write_text(
+                json.dumps({"repository": "K0stIa/srif_vio", "verdict": "VERIFIED"}),
+                encoding="utf-8",
+            )
+
+            # (c) Prior old ECC session + 21 current rows -> 20 current + 1 retained old with unchanged timestamps
+            conn = sqlite3.connect(str(cfg.ecc_db_path))
+            conn.execute(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, task TEXT, project TEXT, harness TEXT, "
+                "working_dir TEXT, state TEXT, worktree_path TEXT, worktree_branch TEXT, "
+                "created_at TEXT, updated_at TEXT, last_heartbeat_at TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO sessions VALUES ('sess-old', 'old', 'proj', 'codex', '/w', 'completed', "
+                "NULL, NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '')"
+            )
+            conn.commit()
+            conn.close()
+
+            snap1 = collect_snapshot(cfg)
+            # (d) QA mtime remains only source_at, not execution_at
+            ep1 = next(e for e in snap1.episodes if e.episode_id == "ep-qa-manifest-job-1")
+            self.assertIsNotNone(ep1.timestamps.source_at)
+            self.assertIsNone(ep1.timestamps.execution_at)
+            # Truthful repr for receipt_verified="false"
+            lean1 = next(e for e in snap1.evidence if e.namespace == "lean_formal")
+            self.assertTrue(any("receipt_verified='false'" in g for g in lean1.correspondence_gaps))
+
+            # Now remove job-2 directory, Lean receipt, and Qual receipt without error; add 21 newer ECC rows
+            shutil.rmtree(j2)
+            (a1 / "proof_receipt.json").unlink()
+            (q1 / "result_manifest.json").unlink()
+            conn = sqlite3.connect(str(cfg.ecc_db_path))
+            for i in range(1, 22):
+                conn.execute(
+                    f"INSERT INTO sessions VALUES ('sess-new-{i:02d}', 'new {i}', 'proj', 'codex', '/w', "
+                    f"'active', NULL, NULL, '2026-12-05T19:{i:02d}:00Z', '2026-12-05T19:{i:02d}:00Z', '')"
+                )
+            conn.commit()
+            conn.close()
+
+            snap2 = collect_snapshot(cfg, previous_snapshot=snap1.to_dict())
+            self.assertEqual({e.episode_id for e in snap2.episodes}, {"ep-qa-manifest-job-1", "ep-qa-manifest-job-2"})
+            self.assertTrue(any(e.namespace == "lean_formal" for e in snap2.evidence))
+            self.assertTrue(any(e.namespace == "native_euroc" for e in snap2.evidence))
+            self.assertEqual(next(s for s in snap2.sources if s.namespace == "rc003_qa").health, SourceHealth.PARTIAL)
+            self.assertEqual(next(s for s in snap2.sources if s.namespace == "lean_formal").health, SourceHealth.PARTIAL)
+            self.assertEqual(next(s for s in snap2.sources if s.namespace == "native_euroc").health, SourceHealth.PARTIAL)
+            self.assertEqual(len(snap2.sessions), 21)
+            old_s = next(s for s in snap2.sessions if s.session_id == "sess-old")
+            self.assertEqual(old_s.timestamps.source_at, "2026-12-01T00:00:00Z")
+            ecc_src = next(s for s in snap2.sources if s.namespace == "ecc_scoped")
+            self.assertEqual(ecc_src.health, SourceHealth.TRUNCATED)
+            self.assertIn("retained 1 prior observations", ecc_src.reason or "")
+
+            # (b) Instrumented _bounded_dirs consumes at most limit + 1 eligible entries
+            bdir = tmp / "bounded_test"
+            bdir.mkdir()
+            for i in range(10):
+                (bdir / f"d{i:02d}").mkdir()
+            real_scandir = os.scandir
+            yielded = 0
+
+            class CountingScandir:
+                def __init__(self, path: Path) -> None:
+                    self._inner = real_scandir(path)
+
+                def __enter__(self):
+                    self._it = self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self._inner.__exit__(*args)
+
+                def __iter__(self):
+                    nonlocal yielded
+                    for entry in self._it:
+                        yielded += 1
+                        yield entry
+
+            with patch("os.scandir", side_effect=lambda p: CountingScandir(p)):
+                dirs, trunc, _ = _bounded_dirs(bdir, 3)
+            self.assertTrue(trunc)
+            self.assertEqual(len(dirs), 3)
+            self.assertEqual(yielded, 4)

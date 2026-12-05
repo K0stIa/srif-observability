@@ -1,0 +1,224 @@
+"""Static SRIF Home HTML renderer with strict XSS escaping and URL allowlist."""
+
+from __future__ import annotations
+
+import html
+from typing import Any
+from urllib.parse import urlparse
+
+from .contracts import EvidenceLane, Snapshot
+
+
+LANE_TITLES = {
+    EvidenceLane.MATH_PROOF.value: "1. Mathematical Model Proof",
+    EvidenceLane.IMPL_CORRESPONDENCE.value: "2. Implementation Correspondence",
+    EvidenceLane.NUMERICAL_VERIFICATION.value: "3. Numerical Verification",
+    EvidenceLane.TRAJECTORY_QUALITY.value: "4. Trajectory Quality",
+}
+
+
+def _esc(val: Any) -> str:
+    if val is None:
+        return "null"
+    return html.escape(str(val), quote=True)
+
+
+def _safe_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlparse(url)
+    if parsed.scheme in {"https", "http"} and parsed.netloc:
+        return html.escape(url, quote=True)
+    return None
+
+
+def render_dashboard_html(snapshot_dict: dict[str, Any], status_dict: dict[str, Any] | None = None) -> str:
+    """Render static HTML for SRIF Home from a snapshot dictionary."""
+    profile = snapshot_dict.get("profile", {})
+    sources = snapshot_dict.get("sources", [])
+    tasks = snapshot_dict.get("tasks", [])
+    sessions = snapshot_dict.get("sessions", [])
+    assessments = snapshot_dict.get("assessments", [])
+    links = snapshot_dict.get("links", {})
+    status_dict = status_dict or {}
+
+    nasiko_url = _safe_url(links.get("nasiko"))
+    ecc_url = _safe_url(links.get("ecc"))
+    openhands_url = _safe_url(links.get("openhands"))
+
+    nav_links = []
+    if nasiko_url:
+        nav_links.append(f'<a class="btn" href="{nasiko_url}" rel="noopener noreferrer">Nasiko Analytics (8444)</a>')
+    if ecc_url:
+        nav_links.append(f'<a class="btn" href="{ecc_url}" rel="noopener noreferrer">ECC Control Pane (8445)</a>')
+    if openhands_url:
+        nav_links.append(f'<a class="btn secondary" href="{openhands_url}" rel="noopener noreferrer">OpenHands Review (443)</a>')
+
+    source_rows = []
+    for src in sources:
+        health = _esc(src.get("health"))
+        source_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(src.get('namespace'))}</code></td>"
+            f"<td><span class=\"pill {health}\">{health}</span></td>"
+            f"<td>{_esc(src.get('record_count'))}</td>"
+            f"<td><code>{_esc(src.get('source_at'))}</code></td>"
+            f"<td>{_esc(src.get('reason') or '-')}</td>"
+            "</tr>"
+        )
+
+    task_rows = []
+    for t in tasks:
+        tested = _esc((t.get("tested_sha") or "")[:12] or "null")
+        curr = _esc((t.get("current_sha") or "")[:12] or "null")
+        app = _esc(t.get("applicability"))
+        task_rows.append(
+            "<tr>"
+            f"<td><strong>{_esc(t.get('task_id'))}</strong></td>"
+            f"<td><code>{_esc(t.get('canonical_state'))}</code></td>"
+            f"<td><span class=\"pill {_esc(t.get('execution'))}\">{_esc(t.get('execution'))}</span></td>"
+            f"<td><span class=\"pill {app}\">{app}</span></td>"
+            f"<td><code>{tested}</code> vs <code>{curr}</code></td>"
+            f"<td>{_esc(t.get('owner'))}</td>"
+            "</tr>"
+        )
+    if not task_rows:
+        task_rows.append('<tr><td colspan="6" class="muted">No canonical tasks recorded.</td></tr>')
+
+    session_rows = []
+    for s in sessions:
+        session_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(s.get('session_id'))}</code></td>"
+            f"<td>{_esc(s.get('source_kind'))}</td>"
+            f"<td>{_esc('linked: ' + str(s.get('task_id')) if s.get('linked') else 'unlinked')}</td>"
+            f"<td><span class=\"pill {_esc(s.get('execution'))}\">{_esc(s.get('execution'))}</span></td>"
+            f"<td>{_esc(s.get('note') or s.get('link_reason') or '-')}</td>"
+            "</tr>"
+        )
+    if not session_rows:
+        session_rows.append('<tr><td colspan="5" class="muted">No scoped agent sessions observed (waiting).</td></tr>')
+
+    lane_cards = []
+    for a in assessments:
+        lane_key = str(a.get("lane", ""))
+        title = LANE_TITLES.get(lane_key, _esc(lane_key))
+        verdict = _esc(a.get("verdict") or "null")
+        app = _esc(a.get("applicability"))
+        prov = _esc(a.get("provenance"))
+        assumptions = ", ".join(_esc(x) for x in (a.get("assumptions") or [])) or "none"
+        gaps = ", ".join(_esc(x) for x in (a.get("correspondence_gaps") or [])) or "none"
+        lane_cards.append(
+            '<div class="card">'
+            f"<h3>{title}</h3>"
+            f"<p><strong>Verdict:</strong> <span class=\"pill {verdict}\">{verdict}</span> "
+            f"<strong>Applicability:</strong> <span class=\"pill {app}\">{app}</span> "
+            f"<strong>Provenance:</strong> <span class=\"pill {prov}\">{prov}</span></p>"
+            f"<p><strong>Checker:</strong> <code>{_esc(a.get('checker'))}</code> | "
+            f"<strong>Scope:</strong> {_esc(a.get('scope') or a.get('reason') or '-')}</p>"
+            f"<p><strong>Assumptions:</strong> {assumptions}</p>"
+            f"<p><strong>Correspondence Gaps:</strong> {gaps}</p>"
+            "</div>"
+        )
+
+    staged = profile.get("staged_revisions", {})
+    status_ok = status_dict.get("ok", True)
+    status_banner = (
+        '<div class="banner ok">Collector status: OK (read-only atomic snapshot)</div>'
+        if status_ok
+        else f'<div class="banner warn">Collector degraded (retained last good snapshot): {_esc(status_dict.get("error"))}</div>'
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SRIF Observability Home</title>
+<style>
+  :root {{ --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; --border:#334155; }}
+  body {{ font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; line-height: 1.5; }}
+  .wrap {{ max-width: 1200px; margin: 0 auto; }}
+  header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px; }}
+  h1 {{ margin: 0; font-size: 1.5rem; }}
+  h2 {{ font-size: 1.15rem; margin-top: 28px; border-left: 3px solid var(--accent); padding-left: 10px; }}
+  h3 {{ margin-top: 0; font-size: 1rem; color: var(--accent); }}
+  .nav {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+  .btn {{ background: var(--accent); color: #0f172a; padding: 8px 14px; border-radius: 6px; text-decoration: none; font-weight: 600; font-size: 0.9rem; }}
+  .btn.secondary {{ background: #334155; color: var(--text); }}
+  .banner {{ padding: 10px 14px; border-radius: 6px; margin-bottom: 18px; font-size: 0.9rem; }}
+  .banner.ok {{ background: rgba(34,197,94,0.12); border: 1px solid var(--ok); }}
+  .banner.warn {{ background: rgba(245,158,11,0.12); border: 1px solid var(--warn); }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }}
+  .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }}
+  table {{ width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; font-size: 0.9rem; }}
+  th, td {{ padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }}
+  th {{ background: #162032; color: var(--muted); font-weight: 600; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.85em; }}
+  .pill {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; background: #334155; }}
+  .pill.ok, .pill.completed, .pill.current, .pill.verified, .pill.VERIFIED {{ background: rgba(34,197,94,0.2); color: #86efac; }}
+  .pill.partial, .pill.historical, .pill.stale, .pill.INCONCLUSIVE, .pill.unverified {{ background: rgba(245,158,11,0.2); color: #fde68a; }}
+  .pill.unavailable, .pill.failed, .pill.NOT_VERIFIED, .pill.conflicting {{ background: rgba(239,68,68,0.2); color: #fca5a5; }}
+  .muted {{ color: var(--muted); }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>SRIF VIO Observability Home</h1>
+      <div class="muted">
+        Repo: <code>{_esc(profile.get('repository'))}</code> |
+        Target: <code>{_esc(profile.get('target_branch'))}</code> |
+        Current Branch/SHA: <code>{_esc(profile.get('current_branch'))}</code> @ <code>{_esc((profile.get('current_sha') or '')[:12] or 'null')}</code>
+      </div>
+    </div>
+    <nav class="nav">{''.join(nav_links)}</nav>
+  </header>
+
+  {status_banner}
+
+  <div class="grid">
+    <div class="card">
+      <h3>Snapshot Metadata</h3>
+      <p><strong>ID:</strong> <code>{_esc(snapshot_dict.get('id'))}</code></p>
+      <p><strong>Generated:</strong> <code>{_esc(snapshot_dict.get('generated_at'))}</code></p>
+      <p><strong>Infra Commit:</strong> <code>{_esc((snapshot_dict.get('infra_commit') or '')[:12] or 'null')}</code></p>
+    </div>
+    <div class="card">
+      <h3>Staged RC-003 Revisions</h3>
+      <p><strong>Board:</strong> <code>{_esc((staged.get('board_revision') or '')[:12] or 'null')}</code></p>
+      <p><strong>Dispatch:</strong> <code>{_esc((staged.get('dispatch_revision') or '')[:12] or 'null')}</code></p>
+      <p><strong>Code:</strong> <code>{_esc((staged.get('code_revision') or '')[:12] or 'null')}</code></p>
+    </div>
+    <div class="card">
+      <h3>Policy &amp; Scope</h3>
+      <p><strong>Auto on Prod:</strong> <code>{_esc(profile.get('allow_auto_on_production'))}</code></p>
+      <p><strong>Mode:</strong> Strictly Read-Only (no dispatch/merge/write)</p>
+    </div>
+  </div>
+
+  <h2>Four Independent Evidence Lanes</h2>
+  <div class="grid">{''.join(lane_cards)}</div>
+
+  <h2>Canonical Task State (Dispatcher Records Only)</h2>
+  <table>
+    <thead><tr><th>Task</th><th>Canonical State</th><th>Execution</th><th>Applicability</th><th>Tested vs Current SHA</th><th>Owner</th></tr></thead>
+    <tbody>{''.join(task_rows)}</tbody>
+  </table>
+
+  <h2>Agent Session State (Scoped Auxiliary View)</h2>
+  <table>
+    <thead><tr><th>Session ID</th><th>Source Kind</th><th>Task Link</th><th>Execution</th><th>Note / Link Reason</th></tr></thead>
+    <tbody>{''.join(session_rows)}</tbody>
+  </table>
+
+  <h2>Source Health</h2>
+  <table>
+    <thead><tr><th>Namespace</th><th>Health</th><th>Records</th><th>Source Timestamp</th><th>Reason</th></tr></thead>
+    <tbody>{''.join(source_rows)}</tbody>
+  </table>
+</div>
+</body>
+</html>
+"""

@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 
 from srif_obs.collectors import CollectorConfig, collect_snapshot, utc_now_iso
+from srif_obs.blade_observation import project_blade_sessions_to_ecc_db
 from srif_obs.dashboard import render_dashboard_html
 from srif_obs.publisher import SnapshotPublisher
 
@@ -61,6 +62,9 @@ def main() -> int:
         board_capture_path=Path(raw_cfg["board_capture_path"]) if raw_cfg.get("board_capture_path") else None,
         board_capture_result_path=Path(raw_cfg["board_capture_result_path"]) if raw_cfg.get("board_capture_result_path") else None,
         board_expected_project_id=raw_cfg.get("board_expected_project_id"),
+        blade_capture_path=Path(raw_cfg["blade_capture_path"]) if raw_cfg.get("blade_capture_path") else None,
+        blade_result_path=Path(raw_cfg["blade_result_path"]) if raw_cfg.get("blade_result_path") else None,
+        blade_expected_host=raw_cfg.get("blade_expected_host"),
     )
 
     publisher = SnapshotPublisher(args.publish_dir)
@@ -75,6 +79,8 @@ def main() -> int:
         from srif_obs.collectors import project_native_sessions_to_ecc_db
         project_native_sessions_to_ecc_db(cfg)
         snapshot = collect_snapshot(cfg, previous_snapshot=prev_snap)
+        if cfg.blade_capture_path is not None or any(s.namespace == "blade_native" for s in snapshot.sessions):
+            snapshot.sources.append(project_blade_sessions_to_ecc_db(cfg.ecc_db_path, snapshot.sessions, snapshot.generated_at))
         frozen_proj = None
         if cfg.frozen_state_dir:
             gen_path = cfg.frozen_state_dir / "generation.json"
@@ -127,3 +133,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

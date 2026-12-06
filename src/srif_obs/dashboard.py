@@ -291,15 +291,44 @@ def render_dashboard_html(
         task_rows.append('<tr><td colspan="6" class="muted">No canonical tasks recorded.</td></tr>')
 
     session_rows = []
+    task_by_id = {t.get("task_id"): t for t in tasks if isinstance(t, dict)}
     for s in sessions:
         ts = s.get("timestamps") or {}
         ts_str = f"start={ts.get('source_at') or 'null'}, end={ts.get('execution_at') or 'null'}"
         note_text = s.get("note") or s.get("link_reason") or "-"
+        session_task = task_by_id.get(s.get("task_id")) if s.get("linked") else None
+        task_link = "unlinked"
+        if session_task:
+            task_observation = session_task.get("source_observation") or {}
+            task_title = task_observation.get("content_title") or session_task.get("task_id")
+            task_url = _safe_url(task_observation.get("content_url"))
+            task_label = _esc(task_title)
+            if task_url:
+                task_label = f'<a href="{task_url}">{task_label}</a>'
+            task_state = session_task.get("canonical_state")
+            task_link = f'{task_label}<br><small>Canonical: {_esc(task_state if task_state is not None else "unknown")}</small>'
+        session_identity = "; ".join(
+            f"{key}={s[key]}" for key in ("host", "role", "run_id", "base_sha") if s.get(key)
+        )
+        if session_identity:
+            note_text = session_identity + "; " + note_text
+        native_usage = (s.get("source_observation") or {}).get("native_usage")
+        if isinstance(native_usage, dict):
+            usage_text = ", ".join(
+                f"{key}={native_usage[key]}" for key in (
+                    "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                    "output_tokens", "reasoning_output_tokens", "total_tokens",
+                ) if native_usage.get(key) is not None
+            ) or "unavailable"
+            note_text += "; native turn usage: " + usage_text
+        missing_clocks = ts.get("missing_reasons") or {}
+        if missing_clocks:
+            note_text += "; " + "; ".join(str(value) for value in missing_clocks.values())
         session_rows.append(
             "<tr>"
             f"<td><code>{_esc(s.get('session_id'))}</code></td>"
             f"<td><code>{_esc(s.get('source_kind'))}</code></td>"
-            f"<td>{_esc('linked: ' + str(s.get('task_id')) if s.get('linked') else 'unlinked')}</td>"
+            f"<td>{task_link}</td>"
             f"<td><span class=\"pill {_esc(s.get('execution'))}\">{_esc(s.get('execution'))}</span></td>"
             f"<td>{_esc(note_text)} <span class=\"muted\">({ _esc(ts_str) })</span></td>"
             "</tr>"
@@ -432,3 +461,4 @@ def render_dashboard_html(
 </body>
 </html>
 """
+

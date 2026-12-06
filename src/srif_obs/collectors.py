@@ -44,6 +44,7 @@ from .contracts import (
     validate_owner_join,
 )
 from .publisher import ImmutableEvidenceStore
+from .blade_observation import BladeScope, collect_blade_sessions
 
 ALLOWED_LINK_SCHEMES = {"https", "http"}
 DEFAULT_MAX_JSON_BYTES = 1_048_576
@@ -247,6 +248,11 @@ def _hydrate_session(raw: dict[str, Any]) -> SessionObservation | None:
             timestamps=_hydrate_timestamps(raw.get("timestamps")),
             link_reason=raw.get("link_reason"),
             note=raw.get("note"),
+            host=raw.get("host"),
+            role=raw.get("role"),
+            run_id=raw.get("run_id"),
+            base_sha=raw.get("base_sha"),
+            source_observation=dict(raw.get("source_observation") or {}),
         )
     except (KeyError, ValueError, TypeError):
         return None
@@ -346,6 +352,9 @@ class CollectorConfig:
     board_capture_path: Path | None = None
     board_capture_result_path: Path | None = None
     board_expected_project_id: str | None = None
+    blade_capture_path: Path | None = None
+    blade_result_path: Path | None = None
+    blade_expected_host: str | None = None
     max_evidence_bytes: int = DEFAULT_MAX_EVIDENCE_BYTES
 
 
@@ -2216,7 +2225,23 @@ def collect_snapshot(
         )
     )
 
-    # 7b. Scoped ECC2 sessions (deduplicate against codex-rollout-adapter sessions so same session is not double-counted)
+    # 7b. Qualified Blade metadata. Reservations alone never become sessions or evidence.
+    prior_blade = _prior_by_id(previous_snapshot, "sessions", "blade_native", "session_id", _hydrate_session)
+    blade_sessions, blade_source, blade_coverage = collect_blade_sessions(
+        capture_path=cfg.blade_capture_path,
+        result_path=cfg.blade_result_path,
+        scope=BladeScope(repo_name, 2, cfg.board_expected_project_id, cfg.blade_expected_host, target_branch),
+        tasks=tasks,
+        previous=prior_blade,
+        occupied_ids={session.session_id for session in sessions},
+        now=now,
+    )
+    sessions.extend(blade_sessions)
+    sources.append(blade_source)
+    coverage.append(blade_coverage)
+    native_session_ids = {session.session_id for session in sessions}
+
+    # 7c. Scoped ECC2 sessions. Derived native replicas do not double-count a session.
     tasks_by_id = {t.task_id: t for t in tasks}
     linkage_map: dict[str, dict[str, Any]] = {}
     if cfg.ecc_linkage_path is not None and cfg.ecc_linkage_path.exists():
@@ -2234,6 +2259,7 @@ def collect_snapshot(
                 """SELECT id, task, project, harness, working_dir, state,
                           worktree_path, worktree_branch, created_at, updated_at, last_heartbeat_at
                    FROM sessions
+                   WHERE harness IS NULL OR harness <> 'blade-native-metadata'
                    ORDER BY updated_at DESC, created_at DESC, id ASC
                    LIMIT 21"""
             ).fetchall()
@@ -2243,7 +2269,7 @@ def collect_snapshot(
             for r in rows[:20]:
                 sid = str(r["id"])
                 current_sids.add(sid)
-                if sid in native_merged:
+                if sid in native_session_ids or r["harness"] == "blade-native-metadata":
                     continue
                 raw_state = r["state"]
                 exec_st = _map_ecc_state(raw_state)
@@ -2283,7 +2309,7 @@ def collect_snapshot(
             retained_ecc_count = 0
             if ecc_trunc:
                 for prev_s in prior_ecc:
-                    if prev_s.session_id not in current_sids and prev_s.session_id not in native_merged:
+                    if prev_s.session_id not in current_sids and prev_s.session_id not in native_session_ids:
                         sessions.append(prev_s)
                         retained_ecc_count += 1
             sources.append(
@@ -2302,7 +2328,7 @@ def collect_snapshot(
             )
             coverage.append(SourceCoverage(family="ecc_scoped", observed=len(rows), handled=ecc_added, skipped=len(rows) - ecc_added, inaccessible=0))
         except sqlite3.Error as exc:
-            sessions.extend([p for p in prior_ecc if p.session_id not in native_merged])
+            sessions.extend([p for p in prior_ecc if p.session_id not in native_session_ids])
             sources.append(
                 SourceStatus(
                     namespace="ecc_scoped",
@@ -2314,7 +2340,7 @@ def collect_snapshot(
             )
             coverage.append(SourceCoverage(family="ecc_scoped", observed=0, handled=len(prior_ecc), skipped=0, inaccessible=1, note=str(exc)))
     else:
-        sessions.extend([p for p in prior_ecc if p.session_id not in native_merged])
+        sessions.extend([p for p in prior_ecc if p.session_id not in native_session_ids])
         sources.append(
             SourceStatus(
                 namespace="ecc_scoped",
@@ -2413,3 +2439,4 @@ def collect_snapshot(
         historical_receipts=historical_receipts,
         is_fixture=False,
     )
+

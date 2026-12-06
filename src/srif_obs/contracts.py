@@ -131,6 +131,11 @@ class SessionObservation:
     timestamps: Timestamps
     link_reason: str | None = None
     note: str | None = None
+    host: str | None = None
+    role: str | None = None
+    run_id: str | None = None
+    base_sha: str | None = None
+    source_observation: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -313,3 +318,4 @@ def link_session_to_task(
         if known_shas and session_sha not in known_shas:
             return False, None, "unlinked: session SHA incompatible with task"
     return True, session_task_id, "linked: explicit task_id + compatible repository"
+

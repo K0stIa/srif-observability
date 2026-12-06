@@ -9,6 +9,18 @@ NAS_DIR="$STATE_ROOT/nasiko"
 QDIR="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
 UDIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 RESERVE_BYTES=$((10 * 1024 * 1024 * 1024))
+ECC_NODE="${ECC_NODE:-/usr/bin/node}"
+
+check_web_sandbox() {
+  [ -x /usr/bin/bwrap ] || { echo "ERROR: /usr/bin/bwrap is required; refusing an unsandboxed web service." >&2; exit 1; }
+  # A fresh install may not have published its first snapshot yet. The empty
+  # projection directory is a valid input; freshness remains unavailable.
+  mkdir -p -m 700 "$STATE_ROOT/published"
+  for role in dashboard ecc-pane ecc-proxy nasiko-proxy; do
+    PYTHONPATH="$REPO_ROOT/src" /usr/bin/python3 -m srif_obs.web_sandbox "$role" \
+      --source-dir "$REPO_ROOT/src" --state-root "$STATE_ROOT" --node "$ECC_NODE" --probe
+  done
+}
 
 check_disk_reserve() {
   local avail
@@ -294,7 +306,7 @@ WantedBy=default.target
 EOF
 }
 
-stage_user_units() {
+stage_collector_units() {
   mkdir -p "$UDIR"
 
   cat >"$UDIR/srif-obs-collector.service" <<EOF
@@ -321,6 +333,10 @@ OnUnitActiveSec=60s
 [Install]
 WantedBy=timers.target
 EOF
+}
+
+stage_web_units() {
+  mkdir -p "$UDIR"
 
   cat >"$UDIR/srif-obs-dashboard.service" <<EOF
 [Unit]
@@ -328,7 +344,8 @@ Description=SRIF Observability Strict Read-Only Home Server
 
 [Service]
 Environment=PYTHONPATH=$REPO_ROOT/src
-ExecStart=/usr/bin/python3 -m srif_obs.server --publish-dir $STATE_ROOT/published --host 127.0.0.1 --port 18443
+ExecStart=/usr/bin/python3 -m srif_obs.web_sandbox dashboard --source-dir $REPO_ROOT/src --state-root $STATE_ROOT
+NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=3
 MemoryMax=128M
@@ -344,7 +361,9 @@ EOF
 Description=SRIF Scoped ECC Control Pane (--read-only)
 
 [Service]
-ExecStart=/usr/bin/node $STATE_ROOT/vendor/ecc/scripts/control-pane.js --read-only --no-open --host 127.0.0.1 --port 18455 --db $STATE_ROOT/ecc/srif_ecc2.db --state-db $STATE_ROOT/ecc/srif_state.db --config $STATE_ROOT/ecc/ecc2.toml
+Environment=PYTHONPATH=$REPO_ROOT/src
+ExecStart=/usr/bin/python3 -m srif_obs.web_sandbox ecc-pane --source-dir $REPO_ROOT/src --state-root $STATE_ROOT --node $ECC_NODE
+NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=3
 MemoryMax=256M
@@ -363,7 +382,8 @@ After=srif-ecc-pane.service
 [Service]
 Environment=PYTHONPATH=$REPO_ROOT/src
 EnvironmentFile=-$STATE_ROOT/ecc/proxy.env
-ExecStart=/usr/bin/python3 -m srif_obs.ecc_proxy
+ExecStart=/usr/bin/python3 -m srif_obs.web_sandbox ecc-proxy --source-dir $REPO_ROOT/src --state-root $STATE_ROOT
+NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=3
 MemoryMax=128M
@@ -381,7 +401,8 @@ After=srif-nasiko-server.service
 
 [Service]
 Environment=PYTHONPATH=$REPO_ROOT/src
-ExecStart=/usr/bin/python3 -m srif_obs.nasiko_proxy
+ExecStart=/usr/bin/python3 -m srif_obs.web_sandbox nasiko-proxy --source-dir $REPO_ROOT/src --state-root $STATE_ROOT
+NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=3
 MemoryMax=128M
@@ -391,6 +412,34 @@ TasksMax=32
 [Install]
 WantedBy=default.target
 EOF
+}
+
+stage_user_units() {
+  stage_collector_units
+  stage_web_units
+}
+
+WEB_SERVICES=(srif-obs-dashboard.service srif-ecc-pane.service srif-ecc-proxy.service srif-nasiko-proxy.service)
+
+harden_existing_web() {
+  check_web_sandbox
+  local backup unit effective
+  backup="$STATE_ROOT/backups/web-before-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  mkdir -p -m 700 "$backup"
+  for unit in "${WEB_SERVICES[@]}"; do
+    if [ -f "$UDIR/$unit" ]; then cp -p "$UDIR/$unit" "$backup/$unit"; else touch "$backup/$unit.absent"; fi
+  done
+  stage_web_units
+  systemctl --user daemon-reload
+  for unit in "${WEB_SERVICES[@]}"; do
+    effective=$(systemctl --user show "$unit" -p ExecStart --value)
+    if [[ "$effective" != *"srif_obs.web_sandbox "* ]]; then
+      echo "ERROR: $unit has an overriding ExecStart; web processes were not restarted. Restore files from $backup before resolving the override." >&2
+      return 1
+    fi
+  done
+  systemctl --user restart "${WEB_SERVICES[@]}"
+  echo "Replaced only web units. Previous unit files are preserved at $backup; collector, Nasiko containers, credentials and canonical dispatcher are unchanged."
 }
 
 OWNED_SERVICES=(
@@ -411,6 +460,7 @@ cmd="${1:-install}"
 case "$cmd" in
   install)
     check_disk_reserve
+    check_web_sandbox
     init_secrets_idempotent
     stage_quadlets
     stage_user_units
@@ -421,6 +471,7 @@ case "$cmd" in
     systemctl --user start srif-obs-collector.service
     ;;
   restore)
+    check_web_sandbox
     if [ -d "$STATE_ROOT/backups/quadlets-disabled" ]; then
       mkdir -p "$QDIR"
       mv -f "$STATE_ROOT/backups/quadlets-disabled/"srif-nasiko* "$QDIR/" 2>/dev/null || true
@@ -433,6 +484,9 @@ case "$cmd" in
     systemctl --user restart "${OWNED_SERVICES[@]}"
     systemctl --user start srif-obs-collector.service
     ;;
+  harden-web)
+    harden_existing_web
+    ;;
   rollback)
     systemctl --user stop "${OWNED_SERVICES[@]}" srif-obs-collector.timer srif-obs-collector.service || true
     systemctl --user disable srif-nasiko-proxy.service srif-ecc-proxy.service srif-ecc-pane.service srif-obs-dashboard.service srif-obs-collector.timer || true
@@ -442,7 +496,7 @@ case "$cmd" in
     echo "Stopped, disabled, and durably deactivated srif-* units and Quadlets while preserving $STATE_ROOT data."
     ;;
   *)
-    echo "Usage: $0 {install|restore|rollback}" >&2
+    echo "Usage: $0 {install|restore|harden-web|rollback}" >&2
     exit 1
     ;;
 esac

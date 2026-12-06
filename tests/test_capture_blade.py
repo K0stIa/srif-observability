@@ -14,6 +14,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+# Production keeps scripts/ and tests/ separate; the review draft is colocated.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_ROOT = REPO_ROOT / "scripts"
+sys.path.insert(0, str(SCRIPT_ROOT if SCRIPT_ROOT.is_dir() else Path(__file__).resolve().parent))
+
 import capture_blade as bridge
 
 

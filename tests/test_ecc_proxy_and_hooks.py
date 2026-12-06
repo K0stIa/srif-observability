@@ -377,25 +377,86 @@ class TestCollectorNegativeControls(unittest.TestCase):
             cfg = self._base_cfg(tmp)
 
             board_path = tmp / "board.json"
-            board_path.write_text(
+            import hashlib
+            from srif_obs.board_projection import compact as bp_compact, sha as bp_sha
+            bp_source = {
+                "repository": "K0stIa/srif_vio",
+                "repository_database_id": 1274539300,
+                "repository_id": "R_kgDOS_ftJM",
+                "owner": {"login": "K0stIa", "database_id": 1167576},
+                "project_id": "PVT_kwDOA123",
+                "project_number": 2,
+                "project_url": "https://github.com/users/K0stIa/projects/2",
+            }
+            bp_items = [{
+                "item_id": "pr-123",
+                "project_id": "PVT_kwDOA123",
+                "archived": False,
+                "scope": "target_repository",
+                "state_owner": {"name": "Super Board", "basis": "configured_project_scope"},
+                "status": {
+                    "name": "In Review",
+                    "updated_at": "2026-12-05T18:59:00Z",
+                    "field_id": "PVTSSF_1",
+                    "option_id": "opt_1",
+                },
+                "item_updated_at": "2026-12-05T18:59:00Z",
+                "content": {
+                    "kind": "PullRequest",
+                    "id": "PR_123",
+                    "number": 123,
+                    "title": "Fix PR 123",
+                    "state": "OPEN",
+                    "url": "https://github.com/K0stIa/srif_vio/pull/123",
+                    "repository": "K0stIa/srif_vio",
+                    "repository_id": "R_kgDOS_ftJM",
+                    "repository_database_id": 1274539300,
+                    "head_sha": "a" * 40,
+                    "base_sha": "b" * 40,
+                    "base_ref_name": "release-condidate",
+                },
+            }]
+            cap_obj = {
+                "schema": "github-project-v2-capture/v1",
+                "kind": "complete-project-items",
+                "replacement_allowed": True,
+                "pagination_complete": True,
+                "atomic_source_snapshot": False,
+                "expected_project_id": "PVT_kwDOA123",
+                "authority": {"dispatcher": "Super Board", "basis": "configured_project_scope", "task_state_writes": False},
+                "collection_started_at": "2026-12-05T19:00:00Z",
+                "collection_finished_at": "2026-12-05T19:00:05Z",
+                "reported_total_count": 1,
+                "captured_item_count": 1,
+                "source_revision_kind": "derived-capture-sha256",
+                "source_revision": bp_sha(bp_compact({"source": bp_source, "items": bp_items})),
+                "source": bp_source,
+                "coverage": {
+                    "target_repository": 1,
+                    "other_repository": 0,
+                    "draft_without_repository_binding": 0,
+                    "unavailable_content": 0,
+                },
+                "items": bp_items,
+            }
+            cap_bytes = json.dumps(cap_obj).encode("utf-8")
+            cap_path = tmp / "capture.json"
+            cap_path.write_bytes(cap_bytes)
+            res_path = tmp / "result.json"
+            res_path.write_text(
                 json.dumps({
-                    "tasks": [{
-                        "task_id": "pr-123",
-                        "repository": "K0stIa/srif_vio",
-                        "owner": "K0stIa",
-                        "canonical_state": "In Review",
-                        "tested_sha": "sha123",
-                        "current_sha": "sha123",
-                        "execution": "completed",
-                        "verified": True,
-                    }]
+                    "schema": "github-project-v2-capture/v1",
+                    "outcome": "complete",
+                    "replacement_allowed": True,
+                    "artifact": "capture.json",
+                    "artifact_sha256": hashlib.sha256(cap_bytes).hexdigest(),
                 }),
                 encoding="utf-8",
             )
             linkage_path = tmp / "ecc_linkage.json"
             linkage_path.write_text(
                 json.dumps({
-                    "sess-1": {"repository": "K0stIa/srif_vio", "task_id": "pr-123", "sha": "sha123"},
+                    "sess-1": {"repository": "K0stIa/srif_vio", "task_id": "pr-123", "sha": "a" * 40},
                 }),
                 encoding="utf-8",
             )
@@ -423,7 +484,13 @@ class TestCollectorNegativeControls(unittest.TestCase):
             conn.close()
 
             cfg2 = CollectorConfig(
-                **{**cfg.__dict__, "board_facts_path": board_path, "ecc_linkage_path": linkage_path}
+                **{
+                    **cfg.__dict__,
+                    "board_capture_path": cap_path,
+                    "board_capture_result_path": res_path,
+                    "board_expected_project_id": "PVT_kwDOA123",
+                    "ecc_linkage_path": linkage_path,
+                }
             )
             snap1 = collect_snapshot(cfg2)
             self.assertEqual(len(snap1.tasks), 1)
@@ -440,8 +507,8 @@ class TestCollectorNegativeControls(unittest.TestCase):
             self.assertFalse(s2.linked)
             self.assertEqual(s2.execution, ExecutionStatus.UNKNOWN)
 
-            # Remove board.json ONLY -> cached board tasks must hydrate so sess-1 STILL links to pr-123
-            board_path.unlink()
+            # Remove capture.json ONLY -> cached board tasks must hydrate so sess-1 STILL links to pr-123
+            cap_path.unlink()
             snap2 = collect_snapshot(cfg2, previous_snapshot=snap1.to_dict())
             self.assertEqual(len(snap2.tasks), 1)
             s1_cached = next(s for s in snap2.sessions if s.session_id == "sess-1")
@@ -671,20 +738,83 @@ class TestCollectorNegativeControls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             ns_dir = tmp / "native_sessions"
-            ns_dir.mkdir()
-            (ns_dir / "sess1.json").write_text(
+            sub = ns_dir / "7978a12859f6a3c014661532"
+            sub.mkdir(parents=True)
+            nd_dir = tmp / "native_delivery"
+            nd_dir.mkdir()
+            sid = "01a2487d-caaf-78d3-879b-b013cbd68e11"
+            tid = "01a2487d-cee7-7233-9dc7-49e411dd3e3d"
+            eid = "c8bb6c35-aacf-577b-87f9-8995604e761c"
+            esha = "3b30e33f2c3d9ac58df5e7223ec5671bb702bfd61b0dfeabaf81f24023c94ebb"
+            csha = "ea10cf09e5922376277154b0a769df1577ec8f26"
+            rid = "srif-doc-audit-dbd43a38-5197-4b68-b6da-637d5a71c3a5"
+            usage = {"input_tokens": 302808, "cached_input_tokens": 253184, "output_tokens": 6003, "cache_write_input_tokens": 0}
+            (sub / f"{eid}.json").write_text(
                 json.dumps({
-                    "session_id": "codex:01a2487d-caaf-78d3-879b-b013cbd68e11",
+                    "schema": "srif.selected-rollout.v1",
                     "source_kind": "codex-rollout-adapter",
-                    "task_id": "WOR-256",
-                    "task_domain": "linear-infrastructure",
-                    "canonical_vio_task_id": None,
-                    "outcome": "complete",
-                    "started_at": "2026-12-05T23:15:32Z",
-                    "ended_at": "2026-12-05T23:17:49Z",
+                    "session_id": sid,
+                    "turn_id": tid,
+                    "event_id": eid,
+                    "event_sha256": esha,
+                    "started_at": "2026-12-05T23:15:34Z",
+                    "ended_at": "2026-12-05T23:17:48Z",
+                    "observed_usage": usage,
+                    "observed_tools": ["t1", "t2", "t3", "t4", "t5", "t6"],
+                    "binding": {
+                        "task_id": "WOR-256",
+                        "candidate_sha": csha,
+                        "run_id": rid,
+                        "repo_remote": "github.com/k0stia/srif_vio",
+                        "repo_root": str(tmp),
+                    },
                 }),
                 encoding="utf-8",
             )
+            # Negative control: foreign repo sidecar must be rejected
+            (sub / "foreign.json").write_text(
+                json.dumps({
+                    "schema": "srif.selected-rollout.v1",
+                    "source_kind": "codex-rollout-adapter",
+                    "session_id": "11111111-1111-1111-1111-111111111111",
+                    "turn_id": tid,
+                    "event_id": "22222222-2222-2222-2222-222222222222",
+                    "event_sha256": esha,
+                    "started_at": "2026-12-05T23:15:34Z",
+                    "ended_at": "2026-12-05T23:17:48Z",
+                    "binding": {
+                        "task_id": "WOR-256",
+                        "candidate_sha": csha,
+                        "run_id": rid,
+                        "repo_remote": "github.com/evil/other",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            nd_bytes = json.dumps({
+                "schema": "srif.native-delivery-readback.v1",
+                "verified_delivery": True,
+                "fixture": False,
+                "event_id": eid,
+                "source_session_id": sid,
+                "server_session_id": "e635c67c-6721-5c4f-bfc1-9d4c3627ba03",
+                "turn_id": tid,
+                "event_sha256": esha,
+                "native_started_at": "2026-12-05T23:15:34Z",
+                "native_ended_at": "2026-12-05T23:17:48Z",
+                "observed_usage": usage,
+                "binding": {
+                    "task_id": "WOR-256",
+                    "candidate_sha": csha,
+                    "run_id": rid,
+                    "repo_remote": "github.com/k0stia/srif_vio",
+                    "repo_root": str(tmp),
+                },
+            }).encode("utf-8")
+            (nd_dir / f"{eid}.json").write_bytes(nd_bytes)
+            import hashlib
+            nd_sha = hashlib.sha256(nd_bytes).hexdigest()
+
             base = self._base_cfg(tmp)
             cfg = CollectorConfig(
                 repo_root=base.repo_root,
@@ -700,15 +830,112 @@ class TestCollectorNegativeControls(unittest.TestCase):
                 evidence_dir=base.evidence_dir,
                 links=base.links,
                 native_sessions_dir=ns_dir,
+                native_delivery_dir=nd_dir,
+                native_delivery_receipt_sha256=nd_sha,
             )
+            from srif_obs.collectors import project_native_sessions_to_ecc_db
+            projected = project_native_sessions_to_ecc_db(cfg)
+            self.assertEqual(projected, 1)
             snap = collect_snapshot(cfg)
             self.assertEqual(len(snap.sessions), 1)
             s = snap.sessions[0]
             self.assertEqual(s.source_kind, "codex-rollout-adapter")
+            self.assertEqual(s.provenance, Provenance.VERIFIED)
             self.assertIsNone(s.task_id)
             self.assertFalse(s.linked)
-            self.assertIn("WOR-256", s.note or "")
-            self.assertIn("linear-infrastructure", s.note or "")
-            self.assertIn("usage=unknown", s.note or "")
-            self.assertEqual(s.timestamps.source_at, "2026-12-05T23:15:32Z")
-            self.assertEqual(s.timestamps.execution_at, "2026-12-05T23:17:49Z")
+            self.assertIn("total=308811", s.note or "")
+            self.assertIn("fresh=49624", s.note or "")
+            self.assertIn("observed_tools=6", s.note or "")
+            # Check derived ECC DB row: tool_calls=6, last_heartbeat_at=None
+            conn = sqlite3.connect(str(cfg.ecc_db_path))
+            row = conn.execute("SELECT harness, tokens_used, tool_calls, last_heartbeat_at FROM sessions WHERE id=?", (sid,)).fetchone()
+            conn.close()
+            self.assertEqual(row, ("codex-rollout-adapter", 308811, 6, None))
+            # Absent pin -> cannot qualify delivery as VERIFIED
+            cfg_unpinned = CollectorConfig(**{**cfg.__dict__, "native_delivery_receipt_sha256": None})
+            snap_unpinned = collect_snapshot(cfg_unpinned)
+            self.assertEqual(snap_unpinned.sessions[0].provenance, Provenance.UNVERIFIED)
+
+    def test_github_history_and_legacy_board_rejected(self) -> None:
+        import hashlib
+        from srif_obs.dashboard import render_dashboard_html
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base = self._base_cfg(tmp)
+            # Legacy board_facts_path alone must NOT produce canonical tasks
+            legacy_board = tmp / "legacy_board.json"
+            legacy_board.write_text(
+                json.dumps({"tasks": [{"task_id": "t1", "repository": "K0stIa/srif_vio", "owner": "Super Board", "canonical_state": "Done"}]}),
+                encoding="utf-8",
+            )
+
+            comments = []
+            records = []
+            for idx, (rtype, role) in enumerate([
+                ("admission_decision", "admission_reviewer"),
+                ("builder_recovery_report", "builder"),
+                ("qa_report", "qa"),
+                ("qa_review_handoff", "qa_reviewer"),
+            ]):
+                nid = f"IC_test_{idx}"
+                body = f"comment body {idx}".encode("utf-8")
+                bsha = hashlib.sha256(body).hexdigest()
+                comments.append({"node_id": nid, "body": body.decode("utf-8")})
+                records.append({
+                    "record_id": nid,
+                    "record_type": rtype,
+                    "role": role,
+                    "source": {
+                        "comment_node_id": nid,
+                        "html_url": f"https://github.com/K0stIa/srif_vio/issues/147#issuecomment-{idx}",
+                        "author": {"login": "tester"},
+                        "created_at": "2026-12-04T09:53:21Z",
+                        "body_sha256": bsha,
+                    },
+                })
+            cap_bytes = json.dumps({"comments": comments}).encode("utf-8")
+            cap_sha = hashlib.sha256(cap_bytes).hexdigest()
+            cap_path = tmp / "cap.json"
+            cap_path.write_bytes(cap_bytes)
+            proj_bytes = json.dumps({
+                "schema": "srif.github-history-projection.v1",
+                "source_capture": {"sha256": cap_sha},
+                "scope": {
+                    "repository": {"database_id": 1274539300},
+                    "issue": {"node_id": "I_kwDOS_ftJM8AAAABlGZF2g"},
+                    "pull_request": {"node_id": "PR_kwDOS_ftJM8AAAABUHCgsw"},
+                },
+                "records": records,
+            }).encode("utf-8")
+            proj_sha = hashlib.sha256(proj_bytes).hexdigest()
+            proj_path = tmp / "proj.json"
+            proj_path.write_bytes(proj_bytes)
+
+            cfg = CollectorConfig(
+                **{
+                    **base.__dict__,
+                    "board_facts_path": legacy_board,
+                    "github_history_projection_path": proj_path,
+                    "github_history_capture_path": cap_path,
+                    "github_history_projection_sha256": proj_sha,
+                    "github_history_capture_sha256": cap_sha,
+                }
+            )
+            snap = collect_snapshot(cfg)
+            self.assertEqual(snap.tasks, [])
+            self.assertEqual(next(s for s in snap.sources if s.namespace == "canonical_board").health, SourceHealth.UNAVAILABLE)
+            self.assertEqual(len(snap.historical_receipts), 4)
+            self.assertEqual(snap.sessions, [])
+            self.assertFalse(any(e.namespace == "github_history" for e in snap.evidence))
+            html_out = render_dashboard_html(snap.to_dict())
+            self.assertIn("IC_test_0", html_out)
+            self.assertIn("builder missing valid lane receipt", html_out)
+
+            # Wrong pin or missing projection file retains all 4 last-good receipts with PARTIAL status
+            proj_path.unlink()
+            snap2 = collect_snapshot(cfg, previous_snapshot=snap.to_dict())
+            self.assertEqual(len(snap2.historical_receipts), 4)
+            gh_src2 = next(s for s in snap2.sources if s.namespace == "github_history")
+            self.assertEqual(gh_src2.health, SourceHealth.PARTIAL)
+            self.assertIn("missing github_history_projection_path", gh_src2.reason or "")

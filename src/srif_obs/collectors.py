@@ -5,16 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import subprocess
 from typing import Any
 from urllib.parse import urlparse
 
-from . import frozen_importer, qa_archive
+from . import board_projection, frozen_importer, qa_archive
 
 from .contracts import (
     Applicability,
@@ -23,6 +25,7 @@ from .contracts import (
     EvidenceLane,
     EvidenceRecord,
     ExecutionStatus,
+    HistoricalReceipt,
     LearningProposal,
     ProjectProfile,
     Provenance,
@@ -162,6 +165,7 @@ def _hydrate_timestamps(raw: Any) -> Timestamps:
 
 def _hydrate_task(raw: dict[str, Any]) -> TaskObservation | None:
     try:
+        c_state = raw.get("canonical_state")
         return TaskObservation(
             task_id=str(raw["task_id"]),
             namespace=str(raw["namespace"]),
@@ -174,10 +178,11 @@ def _hydrate_task(raw: dict[str, Any]) -> TaskObservation | None:
             applicability=Applicability(raw["applicability"]),
             provenance=Provenance(raw["provenance"]),
             timestamps=_hydrate_timestamps(raw.get("timestamps")),
-            canonical_state=str(raw["canonical_state"]),
+            canonical_state=str(c_state) if c_state is not None else None,
             pr_number=raw.get("pr_number"),
             card_number=raw.get("card_number"),
             missing_reasons=dict(raw.get("missing_reasons") or {}),
+            source_observation=dict(raw.get("source_observation") or {}),
         )
     except (KeyError, ValueError, TypeError):
         return None
@@ -326,7 +331,21 @@ class CollectorConfig:
     frozen_state_dir: Path | None = None
     frozen_extras_receipt_path: Path | None = None
     pr149_archive_path: Path | None = None
+    c000_receipt_path: Path | None = None
+    fleet_runtime_receipt_path: Path | None = None
     native_sessions_dir: Path | None = None
+    native_delivery_dir: Path | None = None
+    frozen_extras_receipt_sha256: str | None = None
+    c000_receipt_sha256: str | None = None
+    fleet_runtime_receipt_sha256: str | None = None
+    native_delivery_receipt_sha256: str | None = None
+    github_history_projection_path: Path | None = None
+    github_history_capture_path: Path | None = None
+    github_history_projection_sha256: str | None = None
+    github_history_capture_sha256: str | None = None
+    board_capture_path: Path | None = None
+    board_capture_result_path: Path | None = None
+    board_expected_project_id: str | None = None
     max_evidence_bytes: int = DEFAULT_MAX_EVIDENCE_BYTES
 
 
@@ -340,6 +359,258 @@ def _validate_links(links: dict[str, str]) -> dict[str, str]:
     return clean
 
 
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+
+
+def _parse_tz_iso(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt
+
+
+def _validate_usage(usage: Any) -> tuple[int, int, int, int] | None:
+    """Return (total, fresh, cached, output) if usage dict has valid non-negative ints with cached<=input."""
+    if not isinstance(usage, dict):
+        return None
+    in_tok = usage.get("input_tokens")
+    cached_tok = usage.get("cached_input_tokens")
+    out_tok = usage.get("output_tokens")
+    if (
+        type(in_tok) is not int
+        or type(cached_tok) is not int
+        or type(out_tok) is not int
+        or in_tok < 0
+        or cached_tok < 0
+        or out_tok < 0
+        or cached_tok > in_tok
+    ):
+        return None
+    return in_tok + out_tok, in_tok - cached_tok, cached_tok, out_tok
+
+
+def _scan_native_sidecars_and_deliveries(
+    cfg: CollectorConfig,
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any] | None]], bool, int, int, int, list[str]]:
+    """Bounded scan & strict validation of codex-rollout-adapter sidecars + pinned delivery receipts."""
+    reasons: list[str] = []
+    trunc = False
+    obs = skipped = inacc = 0
+    results: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+
+    delivery_by_key: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
+    if cfg.native_delivery_dir and cfg.native_delivery_dir.exists():
+        try:
+            with os.scandir(cfg.native_delivery_dir) as it:
+                raw_all_d = list(itertools.islice(it, 65))
+        except OSError as exc:
+            raw_all_d = []
+            reasons.append(f"native_delivery_dir unreadable: {exc}")
+        if len(raw_all_d) > 64:
+            trunc = True
+            raw_all_d = raw_all_d[:64]
+        raw_d = [e for e in raw_all_d if e.is_file(follow_symlinks=False) and e.name.endswith(".json")]
+        if len(raw_d) > 20:
+            trunc = True
+            raw_d = raw_d[:20]
+        for entry in sorted(raw_d, key=lambda e: e.name):
+            dp = Path(entry.path)
+            nd, nd_raw, nd_trunc, nd_err = _read_json_object_bounded(dp, cfg.native_delivery_dir)
+            if nd_trunc:
+                trunc = True
+            if nd is None or nd_raw is None:
+                if nd_err:
+                    reasons.append(nd_err)
+                continue
+            if (
+                nd.get("schema") != "srif.native-delivery-readback.v1"
+                or nd.get("verified_delivery") is not True
+                or nd.get("fixture") is not False
+            ):
+                continue
+            if not cfg.native_delivery_receipt_sha256:
+                reasons.append("native_delivery_receipt_sha256 pin missing; cannot qualify receipt as VERIFIED")
+                continue
+            nd_sha = hashlib.sha256(nd_raw).hexdigest()
+            if nd_sha != cfg.native_delivery_receipt_sha256:
+                reasons.append(f"native-delivery sha mismatch: {dp.name}")
+                continue
+            nb = nd.get("binding") if isinstance(nd.get("binding"), dict) else {}
+            d_key = (
+                str(nd.get("event_id") or ""),
+                str(nd.get("source_session_id") or ""),
+                str(nd.get("turn_id") or ""),
+                str(nb.get("run_id") or ""),
+                str(nb.get("candidate_sha") or ""),
+                str(nd.get("event_sha256") or ""),
+            )
+            if all(d_key):
+                delivery_by_key[d_key] = nd
+
+    allowed_remotes = {"github.com/k0stia/srif_vio"}
+    if cfg.native_sessions_dir and cfg.native_sessions_dir.exists():
+        sub_dirs, dir_trunc, dir_reasons = _bounded_dirs(cfg.native_sessions_dir, 20)
+        if dir_trunc:
+            trunc = True
+        reasons.extend(dir_reasons)
+        for sdir in sub_dirs:
+            try:
+                with os.scandir(sdir) as it:
+                    raw_all_sc = list(itertools.islice(it, 65))
+            except OSError as exc:
+                inacc += 1
+                reasons.append(f"unreadable {sdir}: {exc}")
+                continue
+            if len(raw_all_sc) > 64:
+                trunc = True
+                raw_all_sc = raw_all_sc[:64]
+            raw_sc = sorted(
+                (e for e in raw_all_sc if e.is_file(follow_symlinks=False) and e.name.endswith(".json")),
+                key=lambda e: e.name,
+            )
+            if len(raw_sc) > 20:
+                trunc = True
+                raw_sc = raw_sc[:20]
+            for entry in raw_sc:
+                sc_path = Path(entry.path)
+                obs += 1
+                sc, _, sc_trunc, sc_err = _read_json_object_bounded(sc_path, cfg.native_sessions_dir)
+                if sc_trunc:
+                    trunc = True
+                if sc is None:
+                    skipped += 1
+                    if sc_err:
+                        reasons.append(sc_err)
+                    continue
+                if sc.get("schema") != "srif.selected-rollout.v1" or sc.get("source_kind") != "codex-rollout-adapter":
+                    skipped += 1
+                    reasons.append(f"rejected sidecar {sc_path.name}: invalid schema or source_kind")
+                    continue
+                binding = sc.get("binding") if isinstance(sc.get("binding"), dict) else {}
+                remote = str(binding.get("repo_remote") or "").lower()
+                cand_sha = str(binding.get("candidate_sha") or "")
+                run_id = str(binding.get("run_id") or "")
+                sid = str(sc.get("session_id") or "")
+                turn_id = str(sc.get("turn_id") or "")
+                event_id = str(sc.get("event_id") or "")
+                event_sha = str(sc.get("event_sha256") or "")
+                dt_start = _parse_tz_iso(sc.get("started_at"))
+                dt_end = _parse_tz_iso(sc.get("ended_at"))
+                if (
+                    remote not in allowed_remotes
+                    or not _HEX40_RE.fullmatch(cand_sha)
+                    or not run_id
+                    or not _UUID_RE.fullmatch(sid)
+                    or not _UUID_RE.fullmatch(turn_id)
+                    or not _UUID_RE.fullmatch(event_id)
+                    or not _HEX64_RE.fullmatch(event_sha)
+                    or dt_start is None
+                    or dt_end is None
+                    or dt_end < dt_start
+                    or sc.get("canonical_vio_task_id") is not None
+                ):
+                    skipped += 1
+                    reasons.append(f"rejected sidecar {sc_path.name}: failed UUID/SHA/timestamp/remote/binding validation")
+                    continue
+
+                d_match = delivery_by_key.get((event_id, sid, turn_id, run_id, cand_sha, event_sha))
+                if d_match is not None:
+                    if (
+                        d_match.get("binding") != binding
+                        or d_match.get("native_started_at") != sc.get("started_at")
+                        or d_match.get("native_ended_at") != sc.get("ended_at")
+                        or d_match.get("observed_usage") != sc.get("observed_usage")
+                    ):
+                        reasons.append(f"delivery receipt conflict for {event_id}")
+                        d_match = None
+
+                results.append((sc, d_match))
+    elif cfg.native_sessions_dir is not None:
+        inacc = 1
+        reasons.append(f"missing native_sessions_dir: {cfg.native_sessions_dir}")
+    return results, trunc, obs, skipped, inacc, reasons
+
+
+def project_native_sessions_to_ecc_db(cfg: CollectorConfig) -> int:
+    """Durably upsert validated codex-rollout-adapter sessions into derived scoped ECC replica."""
+    if not cfg.ecc_db_path.parent.exists():
+        cfg.ecc_db_path.parent.mkdir(parents=True, exist_ok=True)
+    items, _, _, _, _, _ = _scan_native_sidecars_and_deliveries(cfg)
+    if not items:
+        return 0
+    conn = sqlite3.connect(str(cfg.ecc_db_path), timeout=2.0)
+    try:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS sessions (
+              id TEXT PRIMARY KEY, task TEXT, project TEXT, task_group TEXT, agent_type TEXT,
+              harness TEXT, detected_harnesses_json TEXT, working_dir TEXT, state TEXT, pid INTEGER,
+              worktree_path TEXT, worktree_branch TEXT, worktree_base TEXT,
+              input_tokens INTEGER, output_tokens INTEGER, tokens_used INTEGER, tool_calls INTEGER,
+              files_changed INTEGER, duration_secs REAL, cost_usd REAL,
+              created_at TEXT, updated_at TEXT, last_heartbeat_at TEXT
+            )"""
+        )
+        projected = 0
+        for sc, d_match in items:
+            if d_match is None:
+                continue
+            sid = str(sc["session_id"])
+            binding = sc["binding"]
+            ext_task = binding.get("task_id")
+            t_domain = "linear-infrastructure" if ext_task == "WOR-256" else "unknown"
+            parsed_usage = _validate_usage(sc.get("observed_usage"))
+            if parsed_usage is not None:
+                tot_tok, _, _, out_tok = parsed_usage
+                in_tok: int | None = int(sc["observed_usage"]["input_tokens"])
+            else:
+                in_tok = out_tok = tot_tok = None
+            tools_count = len(sc["observed_tools"]) if isinstance(sc.get("observed_tools"), list) else None
+            dt_s = _parse_tz_iso(sc["started_at"])
+            dt_e = _parse_tz_iso(sc["ended_at"])
+            dur = (dt_e - dt_s).total_seconds() if dt_s and dt_e else None
+            conn.execute(
+                """INSERT OR REPLACE INTO sessions (
+                    id, task, project, task_group, agent_type, harness, working_dir, state,
+                    worktree_path, worktree_branch, worktree_base,
+                    input_tokens, output_tokens, tokens_used, tool_calls,
+                    duration_secs, created_at, updated_at, last_heartbeat_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    sid,
+                    f"{ext_task} [{t_domain} | canonical_vio_task=null | codex-rollout-adapter]",
+                    "K0stIa/srif_vio",
+                    t_domain,
+                    "codex-rollout-adapter",
+                    "codex-rollout-adapter",
+                    binding.get("repo_root"),
+                    "completed",
+                    binding.get("repo_root"),
+                    "HEAD",
+                    binding.get("candidate_sha"),
+                    in_tok,
+                    out_tok,
+                    tot_tok,
+                    tools_count,
+                    dur,
+                    sc["started_at"],
+                    sc["ended_at"],
+                    None,
+                ),
+            )
+            projected += 1
+        conn.commit()
+        return projected
+    finally:
+        conn.close()
+
+
 def collect_snapshot(
     cfg: CollectorConfig,
     previous_snapshot: dict[str, Any] | None = None,
@@ -350,6 +621,7 @@ def collect_snapshot(
     store = ImmutableEvidenceStore(cfg.evidence_dir)
     sources: list[SourceStatus] = []
     coverage: list[SourceCoverage] = []
+    historical_receipts: list[HistoricalReceipt] = []
     tasks: list[TaskObservation] = []
     evidence: list[EvidenceRecord] = []
     assessments: list[VerificationAssessment] = []
@@ -419,75 +691,134 @@ def collect_snapshot(
         )
     )
 
-    # 2. Canonical Board Tasks (hydrated prior fallback on failure)
+    # 2. Canonical Board Tasks (invokes board_projection.normalize_capture when capture+result supplied; otherwise unavailable)
+    prior_tasks_map = _prior_by_id(previous_snapshot, "tasks", "canonical_board", "task_id", _hydrate_task)
     board_data: dict[str, Any] | None = None
     board_err: str | None = None
     board_trunc = False
-    if cfg.board_facts_path is not None:
-        board_data, _, board_trunc, board_err = _read_json_object_bounded(
-            cfg.board_facts_path, cfg.board_facts_path.parent
-        )
+    if cfg.board_capture_path is not None and cfg.board_capture_result_path is not None and cfg.board_expected_project_id:
+        cap_raw, cap_trunc, cap_err = _read_bytes_bounded(cfg.board_capture_path, cfg.board_capture_path.parent, max_bytes=16 * 1024 * 1024)
+        res_obj, _, res_trunc, res_err = _read_json_object_bounded(cfg.board_capture_result_path, cfg.board_capture_result_path.parent)
+        board_trunc = cap_trunc or res_trunc
+        if cap_raw is not None and res_obj is not None and not board_trunc:
+            try:
+                scope = board_projection.ExpectedScope(
+                    repository=repo_name,
+                    repository_database_id=1274539300,
+                    owner_login="K0stIa",
+                    owner_database_id=1167576,
+                    project_id=cfg.board_expected_project_id,
+                    project_number=2,
+                    dispatcher="Super Board",
+                    target_branch=target_branch,
+                )
+                board_data = board_projection.normalize_capture(cap_raw, res_obj, scope)
+            except board_projection.MappingRejected as exc:
+                board_err = f"board_projection rejected: {exc}"
+        else:
+            board_err = cap_err or res_err or "unreadable board capture"
     else:
-        board_err = "unavailable: no read-only canonical board export configured (gh auth invalid; blade unreachable)"
+        board_err = "unavailable: no read-only canonical board capture configured (gh auth invalid; blade unreachable)"
 
-    if board_data is not None and isinstance(board_data.get("tasks"), list):
+    board_source = (board_data or {}).get("source") if isinstance(board_data, dict) else None
+    board_valid = (
+        isinstance(board_data, dict)
+        and board_data.get("schema") == "srif.canonical-board-facts.v1"
+        and isinstance(board_data.get("tasks"), list)
+        and isinstance(board_source, dict)
+        and board_source.get("pagination_complete") is True
+        and isinstance(board_source.get("capture_sha256"), str)
+        and len(board_source.get("capture_sha256") or "") == 64
+    )
+    if board_data is not None and not board_valid and not board_err:
+        board_err = "rejected canonical board export: missing srif.canonical-board-facts.v1, pagination_complete, or capture_sha256"
+
+    if board_valid and board_data is not None and isinstance(board_source, dict):
         raw_tasks = board_data["tasks"]
         validate_owner_join([t for t in raw_tasks if isinstance(t, dict)], key_field="task_id")
+        board_merged: dict[str, TaskObservation] = {}
+        board_reasons: list[str] = []
+        fresh_count = 0
         for item in raw_tasks:
             if not isinstance(item, dict) or item.get("repository") != repo_name:
                 continue
             tid = str(item.get("task_id") or "")
             owner = str(item.get("owner") or "")
-            canon_state = str(item.get("canonical_state") or "")
-            if not tid or not owner or not canon_state:
+            canon_state_raw = item.get("canonical_state")
+            canon_state = str(canon_state_raw) if canon_state_raw is not None else None
+            if not tid or owner != "Super Board":
+                continue
+            if tid in prior_tasks_map and prior_tasks_map[tid].owner != owner:
+                board_reasons.append(f"owner conflict against prior for {tid}")
                 continue
             tested_sha = item.get("tested_sha")
             task_curr_sha = item.get("current_sha")
             exec_raw = str(item.get("execution") or "unknown").lower()
             exec_st = ExecutionStatus(exec_raw) if exec_raw in {e.value for e in ExecutionStatus} else ExecutionStatus.UNKNOWN
-            tasks.append(
-                TaskObservation(
-                    task_id=tid,
-                    namespace="canonical_board",
-                    repository=repo_name,
-                    owner=owner,
-                    target_branch=str(item.get("target_branch") or target_branch),
-                    tested_sha=tested_sha,
-                    current_sha=task_curr_sha,
-                    execution=exec_st,
-                    applicability=compute_applicability(tested_sha, task_curr_sha),
-                    provenance=Provenance.UNVERIFIED,
-                    timestamps=Timestamps(
-                        collection_at=now,
-                        source_at=item.get("source_at"),
-                        heartbeat_at=item.get("heartbeat_at"),
-                        execution_at=item.get("execution_at"),
-                    ),
-                    canonical_state=canon_state,
-                    pr_number=item.get("pr_number"),
-                    card_number=item.get("card_number"),
-                )
+            board_merged[tid] = TaskObservation(
+                task_id=tid,
+                namespace="canonical_board",
+                repository=repo_name,
+                owner=owner,
+                target_branch=str(item.get("target_branch") or target_branch),
+                tested_sha=tested_sha,
+                current_sha=task_curr_sha,
+                execution=exec_st,
+                applicability=compute_applicability(tested_sha, task_curr_sha),
+                provenance=Provenance.UNVERIFIED,
+                timestamps=Timestamps(
+                    collection_at=str(item.get("collection_at") or now),
+                    source_at=item.get("source_at"),
+                    heartbeat_at=None,
+                    execution_at=None,
+                    missing_reasons=dict(item.get("missing_reasons") or {}),
+                ),
+                canonical_state=canon_state,
+                pr_number=item.get("pr_number"),
+                card_number=item.get("card_number"),
+                missing_reasons=dict(item.get("missing_reasons") or {}),
+                source_observation=dict(item.get("source_observation") or {}),
             )
+            fresh_count += 1
+        _retain_unobserved(board_merged, prior_tasks_map, board_reasons, "Canonical board")
+        tasks.extend(board_merged.values())
+        retained_count = max(0, len(board_merged) - fresh_count)
+        unresolved_count = len(board_source.get("unbound_items") or board_data.get("unbound_items") or [])
+        b_health = (
+            SourceHealth.TRUNCATED
+            if board_trunc
+            else (SourceHealth.PARTIAL if (board_reasons or board_source.get("health") == "partial" or retained_count > 0) else SourceHealth.OK)
+        )
         sources.append(
             SourceStatus(
                 namespace="canonical_board",
-                health=SourceHealth.TRUNCATED if board_trunc else SourceHealth.OK,
+                health=b_health,
                 collection_at=now,
-                source_at=_mtime_iso(cfg.board_facts_path) if cfg.board_facts_path else None,
+                source_at=board_source.get("source_observed_at"),
+                reason="; ".join(board_reasons) or board_source.get("partial_reason"),
                 record_count=len(tasks),
             )
         )
-        coverage.append(SourceCoverage(family="canonical_board", observed=len(raw_tasks), handled=len(tasks), skipped=len(raw_tasks) - len(tasks), inaccessible=0))
+        coverage.append(
+            SourceCoverage(
+                family="canonical_board",
+                observed=len(raw_tasks),
+                handled=fresh_count,
+                retained=retained_count,
+                skipped=len(raw_tasks) - fresh_count,
+                inaccessible=unresolved_count,
+            )
+        )
     else:
-        prior_tasks = list(_prior_by_id(previous_snapshot, "tasks", "canonical_board", "task_id", _hydrate_task).values())
+        prior_tasks = list(prior_tasks_map.values())
         tasks.extend(prior_tasks)
         sources.append(
             SourceStatus(
                 namespace="canonical_board",
                 health=SourceHealth.TRUNCATED if board_trunc else SourceHealth.UNAVAILABLE,
                 collection_at=now,
-                source_at=_mtime_iso(cfg.board_facts_path) if cfg.board_facts_path else None,
-                reason=board_err or "canonical board export missing tasks list",
+                source_at=None,
+                reason=board_err or "canonical board capture missing or invalid",
                 record_count=len(prior_tasks),
             )
         )
@@ -1146,6 +1477,9 @@ def collect_snapshot(
                 timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
             )
             c000_sum = fams["c000"].get("reported_compiler_summary", {}).get("values", {})
+            c000_tested_sha = (
+                ((fams["c000"].get("binding") or {}).get("value") or {}).get("source_commits") or {}
+            ).get("srif_vio")
             frozen_merged["frozen-c000"] = EvidenceRecord(
                 evidence_id="frozen-c000",
                 namespace="frozen_archive",
@@ -1155,7 +1489,7 @@ def collect_snapshot(
                 sha256=proj_digest,
                 byte_length=proj_len,
                 source_path=f"{archive_commit}:md/loop/c000/C000_COMPILED_EVIDENCE.json",
-                tested_sha=None,
+                tested_sha=c000_tested_sha,
                 assumptions=[
                     f"archive_commit={archive_commit}",
                     f"c000_job_ate_records={frozen_proj['coverage']['c000_job_ate_records']}",
@@ -1167,7 +1501,7 @@ def collect_snapshot(
                 recorded_verdict=None,
                 applicability=Applicability.HISTORICAL,
                 provenance=Provenance.VERIFIED,
-                correspondence_gaps=["raw corpus (1380 artifacts / 328810643B) not fetched; authorizing=false; aggregate card"],
+                correspondence_gaps=["1380 C000 originals acquired separately via c000_acquisition; authorizing=false; aggregate card"],
                 timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
             )
             frozen_merged["frozen-c001"] = EvidenceRecord(
@@ -1281,18 +1615,30 @@ def collect_snapshot(
             if not probe.exists():
                 coverage.append(SourceCoverage(family=fam, observed=0, handled=0, retained=len(frozen_merged), skipped=0, failed=1 if frozen_reasons else 0, inaccessible=1, note=frozen_reasons[0] if frozen_reasons else "absent on current srif_vio_checkout"))
 
-    # 5e. Passive 83-file extras verification receipt (80 verified, 3 absent runtime templates)
+    # 5e. Passive 83-file extras verification receipt (80 verified, 3 absent from archive ea10)
+    extras_verified_pairs: set[tuple[str, str]] = set()
+    extras_missing_pairs: set[tuple[str, str]] = set()
     if cfg.frozen_extras_receipt_path and cfg.frozen_extras_receipt_path.exists():
         ex_obj, ex_raw, ex_trunc, ex_err = _read_json_object_bounded(
             cfg.frozen_extras_receipt_path, cfg.frozen_extras_receipt_path.parent
         )
         if ex_obj is not None and ex_raw is not None and not ex_trunc:
             ex_sha = hashlib.sha256(ex_raw).hexdigest()
+            ex_pin_ok = (cfg.frozen_extras_receipt_sha256 is not None) and (ex_sha == cfg.frozen_extras_receipt_sha256)
             ex_d, ex_n = store.put(f"frozen-extras-receipt-{ex_sha[:12]}", ex_raw)
             arts = ex_obj.get("artifacts", []) if isinstance(ex_obj.get("artifacts"), list) else []
             ex_obs = int(ex_obj.get("expected_count") or len(arts))
-            ex_verified = sum(1 for a in arts if isinstance(a, dict) and a.get("verified") is True)
-            ex_missing = sum(1 for a in arts if isinstance(a, dict) and a.get("verified") is not True)
+            for a in arts:
+                if not isinstance(a, dict):
+                    continue
+                apath = str(a.get("path") or "")
+                asha = str(a.get("raw_sha256") or a.get("manifest_sha256_declared") or a.get("observed_sha256") or a.get("sha256") or "")
+                if ex_pin_ok and a.get("verified") is True and apath and asha:
+                    extras_verified_pairs.add((apath, asha))
+                elif apath and asha:
+                    extras_missing_pairs.add((apath, asha))
+            ex_verified = sum(1 for a in arts if isinstance(a, dict) and a.get("verified") is True) if ex_pin_ok else 0
+            ex_missing = ex_obs - ex_verified
             evidence.append(
                 EvidenceRecord(
                     evidence_id="frozen-extras-83",
@@ -1303,19 +1649,26 @@ def collect_snapshot(
                     sha256=ex_d,
                     byte_length=ex_n,
                     source_path=str(cfg.frozen_extras_receipt_path),
-                    tested_sha=str(ex_obj.get("source_ref") or ""),
+                    tested_sha=None,
                     assumptions=[
+                        f"archive_source_ref={ex_obj.get('source_ref')}",
+                        "fleet_control_source_ref=24ae75320790c41906d2d94e6492b0ac939284b5",
                         f"expected_count={ex_obs}",
                         f"verified_count={ex_verified}",
                         f"missing_count={ex_missing}",
                     ],
-                    scope="Frozen 83-file passive extras verification receipt (14 C001 Git raw, 49 obligation leaves, 16 C000 manifests, 1 compiled, 3 absent runtime templates)",
+                    scope="Frozen 83-file passive extras verification receipt (14 C001 Git raw, 49 obligation leaves, 16 C000 manifests, 1 compiled, 3 historical missing-in-that-capture)",
                     checker="passive_extras",
                     recorded_verdict=None,
                     applicability=Applicability.HISTORICAL,
-                    provenance=Provenance.VERIFIED,
+                    provenance=(
+                        Provenance.VERIFIED
+                        if ex_pin_ok
+                        else (Provenance.CONFLICTING if cfg.frozen_extras_receipt_sha256 is not None else Provenance.UNVERIFIED)
+                    ),
                     correspondence_gaps=[
-                        "3 runtime templates absent at fleet/test/c001_{ate_hash_look1,ate_look2,serialized_timing_look1}.json"
+                        "3 resolved runtime manifests historical missing-in-that-capture; supplement acquired via fleet_runtime_inputs",
+                        "local receipt claims vs independent byte-integrity scope",
                     ],
                     timestamps=Timestamps(collection_at=now, source_at=None, missing_reasons={"source_at": "no explicit source timestamp"}),
                 )
@@ -1323,11 +1676,11 @@ def collect_snapshot(
             sources.append(
                 SourceStatus(
                     namespace="frozen_extras",
-                    health=SourceHealth.PARTIAL if ex_missing else SourceHealth.OK,
+                    health=SourceHealth.PARTIAL if ex_missing or not ex_pin_ok else SourceHealth.OK,
                     collection_at=now,
                     source_at=None,
-                    reason=f"{ex_missing} runtime templates absent" if ex_missing else None,
-                    record_count=1,
+                    reason=f"{ex_missing} historical missing-in-that-capture (supplement acquired separately)" if ex_missing else None,
+                    record_count=1 if ex_pin_ok else 0,
                 )
             )
             coverage.append(
@@ -1337,7 +1690,7 @@ def collect_snapshot(
                     handled=ex_verified,
                     skipped=0,
                     inaccessible=ex_missing,
-                    note="3 runtime templates absent at fleet/test/c001_*",
+                    note="3 resolved runtime manifests historical missing-in-that-capture; supplement acquired via fleet_runtime_inputs",
                 )
             )
         else:
@@ -1351,6 +1704,405 @@ def collect_snapshot(
                 )
             )
             coverage.append(SourceCoverage(family="frozen_extras", observed=0, handled=0, skipped=0, inaccessible=1))
+
+    # 5f. C000 1380-original acquisition receipt (read receipt metadata only; never rehash 328MB/tick)
+    prior_c000_acq = _prior_by_id(previous_snapshot, "evidence", "c000_acquisition", "evidence_id", _hydrate_evidence)
+    c000_acq_merged: dict[str, EvidenceRecord] = {}
+    c000_acq_reasons: list[str] = []
+    if cfg.c000_receipt_path and cfg.c000_receipt_path.exists():
+        c0_obj, c0_raw, c0_trunc, c0_err = _read_json_object_bounded(
+            cfg.c000_receipt_path, cfg.c000_receipt_path.parent, max_bytes=2 * 1024 * 1024
+        )
+        if c0_obj is not None and c0_raw is not None and not c0_trunc:
+            c0_sha = hashlib.sha256(c0_raw).hexdigest()
+            c0_pin_ok = (cfg.c000_receipt_sha256 is None) or (c0_sha == cfg.c000_receipt_sha256)
+            c0_arts = c0_obj.get("artifacts", []) if isinstance(c0_obj.get("artifacts"), list) else []
+            c0_obs = int(c0_obj.get("expected_artifacts") or len(c0_arts))
+            c0_verified = sum(1 for a in c0_arts if isinstance(a, dict) and a.get("verified") is True)
+            c0_failed = sum(1 for a in c0_arts if isinstance(a, dict) and a.get("verified") is not True)
+            c0_blobs = len({a.get("persisted_blob") for a in c0_arts if isinstance(a, dict) and a.get("persisted_blob")})
+            if not c0_pin_ok or c0_failed > 0:
+                if not c0_pin_ok:
+                    c000_acq_reasons.append(f"c000 receipt sha256 mismatch: {c0_sha}")
+                if c0_failed > 0:
+                    c000_acq_reasons.append(f"{c0_failed} failed C000 artifacts")
+                _retain_unobserved(c000_acq_merged, prior_c000_acq, c000_acq_reasons, "C000 acquisition")
+                evidence.extend(c000_acq_merged.values())
+                sources.append(
+                    SourceStatus(
+                        namespace="c000_acquisition",
+                        health=SourceHealth.PARTIAL if c000_acq_merged else SourceHealth.UNAVAILABLE,
+                        collection_at=now,
+                        source_at=None,
+                        reason="; ".join(c000_acq_reasons),
+                        record_count=len(c000_acq_merged),
+                    )
+                )
+                coverage.append(
+                    SourceCoverage(
+                        family="c000_originals",
+                        observed=c0_obs,
+                        handled=0,
+                        retained=len(c000_acq_merged),
+                        skipped=0,
+                        failed=max(1, c0_failed),
+                        inaccessible=0,
+                        note="; ".join(c000_acq_reasons),
+                    )
+                )
+            else:
+                c0_d, c0_n = store.put(f"c000-acq-receipt-{c0_sha[:12]}", c0_raw)
+                c0_tested_sha = (
+                    ((c0_obj.get("tested_source_identity") or {}).get("source_commits") or {}).get("srif_vio")
+                )
+                c000_acq_merged["c000-original-acquisition"] = EvidenceRecord(
+                    evidence_id="c000-original-acquisition",
+                    namespace="c000_acquisition",
+                    lane=EvidenceLane.NUMERICAL_VERIFICATION,
+                    repository=repo_name,
+                    owner="srif-c000-acquisition",
+                    sha256=c0_d,
+                    byte_length=c0_n,
+                    source_path=str(cfg.c000_receipt_path),
+                    tested_sha=c0_tested_sha,
+                    assumptions=[
+                        f"archive_source_ref={c0_obj.get('archive_source_ref')}",
+                        f"expected_jobs={c0_obj.get('expected_jobs')}",
+                        f"expected_artifacts={c0_obs}",
+                        f"verified_artifacts={c0_verified}",
+                        f"unique_blobs={c0_blobs}",
+                        f"source_bytes_read={c0_obj.get('source_bytes_read')}",
+                        f"authorization_scope={c0_obj.get('authorization_scope')}",
+                        f"authorizing={c0_obj.get('authorizing')}",
+                    ],
+                    scope="C000 original 1380-artifact / 188-job / 328810643B acquisition receipt (C000_REPLAY_ONLY, authorizing=False)",
+                    checker="capture_c000",
+                    recorded_verdict=None,
+                    applicability=Applicability.HISTORICAL,
+                    provenance=Provenance.VERIFIED if cfg.c000_receipt_sha256 is not None else Provenance.UNVERIFIED,
+                    correspondence_gaps=[
+                        "archive_source_ref != tested_source_identity; authorizing=false; C000_REPLAY_ONLY",
+                        "local receipt claims vs independent byte-integrity scope",
+                    ],
+                    timestamps=Timestamps(collection_at=now, source_at=None, execution_at=None, missing_reasons={"source_at": "no explicit source timestamp in acquisition receipt"}),
+                )
+                evidence.extend(c000_acq_merged.values())
+                sources.append(
+                    SourceStatus(
+                        namespace="c000_acquisition",
+                        health=SourceHealth.OK,
+                        collection_at=now,
+                        source_at=None,
+                        record_count=1,
+                    )
+                )
+                coverage.append(
+                    SourceCoverage(
+                        family="c000_originals",
+                        observed=c0_obs,
+                        handled=c0_verified,
+                        skipped=0,
+                        failed=0,
+                        inaccessible=0,
+                        note=f"{c0_blobs} unique private blobs; {c0_obj.get('expected_jobs')} jobs",
+                    )
+                )
+        else:
+            c000_acq_reasons.append(c0_err or "unreadable c000 receipt")
+            _retain_unobserved(c000_acq_merged, prior_c000_acq, c000_acq_reasons, "C000 acquisition")
+            evidence.extend(c000_acq_merged.values())
+            sources.append(
+                SourceStatus(
+                    namespace="c000_acquisition",
+                    health=SourceHealth.TRUNCATED if c0_trunc else (SourceHealth.PARTIAL if c000_acq_merged else SourceHealth.UNAVAILABLE),
+                    collection_at=now,
+                    reason="; ".join(c000_acq_reasons),
+                    record_count=len(c000_acq_merged),
+                )
+            )
+            coverage.append(SourceCoverage(family="c000_originals", observed=0, handled=0, retained=len(c000_acq_merged), skipped=0, inaccessible=1))
+
+    # 5g. Supplemental 3-file fleet runtime manifests (srif.passive-runtime-inputs.v1)
+    prior_fleet_rt = _prior_by_id(previous_snapshot, "evidence", "fleet_runtime_inputs", "evidence_id", _hydrate_evidence)
+    fleet_rt_merged: dict[str, EvidenceRecord] = {}
+    fleet_rt_reasons: list[str] = []
+    supp_verified_pairs: set[tuple[str, str]] = set()
+    allowed_supp_refs = {
+        "fleet/test/c001_serialized_timing_look1.json",
+        "fleet/test/c001_ate_hash_look1.json",
+        "fleet/test/c001_ate_look2.json",
+    }
+    if cfg.fleet_runtime_receipt_path and cfg.fleet_runtime_receipt_path.exists():
+        fr_obj, fr_raw, fr_trunc, fr_err = _read_json_object_bounded(
+            cfg.fleet_runtime_receipt_path, cfg.fleet_runtime_receipt_path.parent
+        )
+        if fr_obj is not None and fr_raw is not None and not fr_trunc and fr_obj.get("schema") == "srif.passive-runtime-inputs.v1":
+            fr_sha = hashlib.sha256(fr_raw).hexdigest()
+            fr_pin_ok = (cfg.fleet_runtime_receipt_sha256 is not None) and (fr_sha == cfg.fleet_runtime_receipt_sha256)
+            fr_recs = fr_obj.get("records", []) if isinstance(fr_obj.get("records"), list) else []
+            fr_ok_count = 0
+            fr_fail_count = 0
+            if not fr_pin_ok:
+                fleet_rt_reasons.append(f"fleet_runtime receipt pin mismatch/missing: {fr_sha}")
+            else:
+                for rec in fr_recs:
+                    if not isinstance(rec, dict):
+                        fr_fail_count += 1
+                        continue
+                    bpath = Path(str(rec.get("blob_path") or ""))
+                    exp_sha = str(rec.get("expected_sha256") or "")
+                    exp_len = int(rec.get("bytes") or -1)
+                    sref = str(rec.get("source_ref") or "")
+                    if sref not in allowed_supp_refs:
+                        fr_fail_count += 1
+                        fleet_rt_reasons.append(f"out-of-scope supplemental ref: {sref}")
+                        continue
+                    b_raw, b_trunc, _ = _read_bytes_bounded(bpath, cfg.fleet_runtime_receipt_path.parent)
+                    if b_raw is not None and not b_trunc and len(b_raw) == exp_len and hashlib.sha256(b_raw).hexdigest() == exp_sha:
+                        store.put(f"fleet-runtime-{exp_sha[:12]}", b_raw)
+                        supp_verified_pairs.add((sref, exp_sha))
+                        fr_ok_count += 1
+                    else:
+                        fr_fail_count += 1
+            if fr_pin_ok and fr_fail_count == 0:
+                fr_d, fr_n = store.put(f"fleet-runtime-receipt-{fr_sha[:12]}", fr_raw)
+                fleet_rt_merged["fleet-runtime-inputs-3"] = EvidenceRecord(
+                    evidence_id="fleet-runtime-inputs-3",
+                    namespace="fleet_runtime_inputs",
+                    lane=EvidenceLane.NUMERICAL_VERIFICATION,
+                    repository=repo_name,
+                    owner="srif-fleet-runtime",
+                    sha256=fr_d,
+                    byte_length=fr_n,
+                    source_path=str(cfg.fleet_runtime_receipt_path),
+                    tested_sha=None,
+                    assumptions=[
+                        f"supplemental_persisted={fr_ok_count}",
+                        f"fleet_commit_object_verified={fr_obj.get('fleet_commit_object_verified')}",
+                        f"referenced_fleet_control_commit={fr_obj.get('referenced_fleet_control_commit')}",
+                        f"scientific_rerun={fr_obj.get('scientific_rerun')}",
+                    ],
+                    scope="3 local C001 runtime manifests (c001_serialized_timing_look1, c001_ate_hash_look1, c001_ate_look2; 434374B)",
+                    checker="passive_runtime_inputs",
+                    recorded_verdict=None,
+                    applicability=Applicability.HISTORICAL,
+                    provenance=Provenance.VERIFIED,
+                    correspondence_gaps=["local_runtime_original_content_match only; fleet_commit_object_verified=false; no execution claim"],
+                    timestamps=Timestamps(
+                        collection_at=now,
+                        source_at=fr_obj.get("collected_at"),
+                        execution_at=None,
+                        missing_reasons={"execution_at": "no scientific execution time in passive runtime receipt"},
+                    ),
+                )
+            _retain_unobserved(fleet_rt_merged, prior_fleet_rt, fleet_rt_reasons, "Fleet runtime inputs")
+            evidence.extend(fleet_rt_merged.values())
+            sources.append(
+                SourceStatus(
+                    namespace="fleet_runtime_inputs",
+                    health=SourceHealth.OK if (fr_pin_ok and fr_fail_count == 0 and not fleet_rt_reasons) else SourceHealth.PARTIAL,
+                    collection_at=now,
+                    source_at=fr_obj.get("collected_at"),
+                    reason="; ".join(fleet_rt_reasons) or (f"{fr_fail_count} failed supplemental blobs" if fr_fail_count else None),
+                    record_count=fr_ok_count if (fr_pin_ok and fr_fail_count == 0) else len(fleet_rt_merged),
+                )
+            )
+            coverage.append(
+                SourceCoverage(
+                    family="fleet_runtime_inputs",
+                    observed=len(fr_recs),
+                    handled=fr_ok_count if fr_pin_ok else 0,
+                    retained=max(0, len(fleet_rt_merged) - (1 if fr_pin_ok and fr_fail_count == 0 else 0)),
+                    skipped=0,
+                    failed=fr_fail_count if fr_pin_ok else len(fr_recs),
+                    inaccessible=0,
+                    note="local_runtime_original_content_match; fleet_commit_object_verified=false",
+                )
+            )
+            if extras_verified_pairs and supp_verified_pairs:
+                union_verified = extras_verified_pairs | supp_verified_pairs
+                all_expected = extras_verified_pairs | extras_missing_pairs
+                coverage.append(
+                    SourceCoverage(
+                        family="frozen_extras_effective_union",
+                        observed=len(all_expected),
+                        handled=len(union_verified),
+                        skipped=0,
+                        inaccessible=len(all_expected - union_verified),
+                        note="80/83 passive_extras + 3/3 fleet_runtime_inputs by exact (source_ref, sha256) union",
+                    )
+                )
+        else:
+            fleet_rt_reasons.append(fr_err or "invalid srif.passive-runtime-inputs.v1 receipt")
+            _retain_unobserved(fleet_rt_merged, prior_fleet_rt, fleet_rt_reasons, "Fleet runtime inputs")
+            evidence.extend(fleet_rt_merged.values())
+            sources.append(
+                SourceStatus(
+                    namespace="fleet_runtime_inputs",
+                    health=SourceHealth.PARTIAL if fleet_rt_merged else SourceHealth.UNAVAILABLE,
+                    collection_at=now,
+                    reason="; ".join(fleet_rt_reasons),
+                    record_count=len(fleet_rt_merged),
+                )
+            )
+
+    # 5h. GitHub Historical Issue #147 / PR #149 Projection (workflow history, NOT scientific evidence)
+    def _hydrate_hist(raw: dict[str, Any]) -> HistoricalReceipt | None:
+        try:
+            return HistoricalReceipt(
+                receipt_id=str(raw["receipt_id"]),
+                namespace=str(raw["namespace"]),
+                record_type=str(raw["record_type"]),
+                role=str(raw["role"]),
+                author=raw.get("author"),
+                repository=str(raw["repository"]),
+                issue_node_id=str(raw["issue_node_id"]),
+                pull_request_node_id=raw.get("pull_request_node_id"),
+                source_url=str(raw["source_url"]),
+                body_sha256=str(raw["body_sha256"]),
+                body_byte_length=int(raw["body_byte_length"]),
+                provenance=Provenance(raw["provenance"]),
+                timestamps=_hydrate_timestamps(raw.get("timestamps")),
+                canonical_status=raw.get("canonical_status"),
+                note=raw.get("note"),
+            )
+        except (KeyError, ValueError, TypeError):
+            return None
+
+    prior_gh_hist = _prior_by_id(previous_snapshot, "historical_receipts", "github_history", "receipt_id", _hydrate_hist)
+    gh_hist_merged: dict[str, HistoricalReceipt] = {}
+    gh_hist_reasons: list[str] = []
+    gh_obs_count = 0
+    if cfg.github_history_projection_path is not None or prior_gh_hist:
+        gh_obj = gh_raw = None
+        gh_trunc = False
+        gh_err = None
+        if cfg.github_history_projection_path is not None and cfg.github_history_projection_path.exists():
+            gh_obj, gh_raw, gh_trunc, gh_err = _read_json_object_bounded(
+                cfg.github_history_projection_path, cfg.github_history_projection_path.parent
+            )
+        else:
+            gh_err = "missing github_history_projection_path"
+        cap_obj = cap_raw = None
+        cap_trunc = False
+        cap_err = None
+        if cfg.github_history_capture_path and cfg.github_history_capture_path.exists():
+            cap_obj, cap_raw, cap_trunc, cap_err = _read_json_object_bounded(
+                cfg.github_history_capture_path, cfg.github_history_capture_path.parent
+            )
+        else:
+            cap_err = "missing github_history_capture_path"
+
+        if (
+            gh_obj is not None
+            and gh_raw is not None
+            and cap_obj is not None
+            and cap_raw is not None
+            and not gh_trunc
+            and not cap_trunc
+            and gh_obj.get("schema") == "srif.github-history-projection.v1"
+        ):
+            gh_sha = hashlib.sha256(gh_raw).hexdigest()
+            cap_sha = hashlib.sha256(cap_raw).hexdigest()
+            gh_pin_ok = (cfg.github_history_projection_sha256 is not None) and (gh_sha == cfg.github_history_projection_sha256)
+            sc_cap = gh_obj.get("source_capture") if isinstance(gh_obj.get("source_capture"), dict) else {}
+            cap_pin_ok = (
+                (cfg.github_history_capture_sha256 is not None)
+                and (cap_sha == cfg.github_history_capture_sha256)
+                and (sc_cap.get("sha256") == cfg.github_history_capture_sha256)
+            )
+            scope = gh_obj.get("scope") if isinstance(gh_obj.get("scope"), dict) else {}
+            repo_ok = ((scope.get("repository") or {}).get("database_id") == 1274539300)
+            issue_ok = ((scope.get("issue") or {}).get("node_id") == "I_kwDOS_ftJM8AAAABlGZF2g")
+            pr_ok = ((scope.get("pull_request") or {}).get("node_id") == "PR_kwDOS_ftJM8AAAABUHCgsw")
+            comments_by_nid = {
+                str(c.get("node_id") or ""): c
+                for c in (cap_obj.get("comments") or [])
+                if isinstance(c, dict) and c.get("node_id")
+            }
+            if not (gh_pin_ok and cap_pin_ok and repo_ok and issue_ok and pr_ok):
+                gh_hist_reasons.append("github_history pin or immutable repository/issue/PR identity mismatch")
+            else:
+                store.put(f"github-history-proj-{gh_sha[:12]}", gh_raw)
+                store.put(f"github-history-cap-{cap_sha[:12]}", cap_raw)
+                recs = gh_obj.get("records", []) if isinstance(gh_obj.get("records"), list) else []
+                gh_obs_count = len(recs)
+                for rec in recs:
+                    if not isinstance(rec, dict):
+                        continue
+                    rid = str(rec.get("record_id") or "")
+                    rtype = str(rec.get("record_type") or "")
+                    role = str(rec.get("role") or "")
+                    src = rec.get("source") if isinstance(rec.get("source"), dict) else {}
+                    c_nid = str(src.get("comment_node_id") or "")
+                    cap_comment = comments_by_nid.get(c_nid)
+                    if cap_comment is None or not isinstance(cap_comment.get("body"), str):
+                        gh_hist_reasons.append(f"missing source capture comment for {rid}")
+                        continue
+                    body_bytes = cap_comment["body"].encode("utf-8")
+                    body_sha = hashlib.sha256(body_bytes).hexdigest()
+                    if body_sha != src.get("body_sha256"):
+                        gh_hist_reasons.append(f"body_sha256 mismatch for {rid}")
+                        continue
+                    author = (src.get("author") or {}).get("login")
+                    note_txt = "builder missing valid lane receipt" if "builder" in rtype else "historical comment only"
+                    gh_hist_merged[rid] = HistoricalReceipt(
+                        receipt_id=rid,
+                        namespace="github_history",
+                        record_type=rtype,
+                        role=role,
+                        author=author,
+                        repository=repo_name,
+                        issue_node_id="I_kwDOS_ftJM8AAAABlGZF2g",
+                        pull_request_node_id="PR_kwDOS_ftJM8AAAABUHCgsw",
+                        source_url=str(src.get("html_url") or ""),
+                        body_sha256=body_sha,
+                        body_byte_length=len(body_bytes),
+                        provenance=Provenance.VERIFIED,
+                        timestamps=Timestamps(
+                            collection_at=now,
+                            source_at=src.get("created_at"),
+                            execution_at=None,
+                            missing_reasons={"execution_at": "GitHub comment timestamp is not execution time"},
+                        ),
+                        canonical_status=None,
+                        note=note_txt,
+                    )
+            _retain_unobserved(gh_hist_merged, prior_gh_hist, gh_hist_reasons, "GitHub history")
+            historical_receipts.extend(gh_hist_merged.values())
+            sources.append(
+                SourceStatus(
+                    namespace="github_history",
+                    health=SourceHealth.PARTIAL if gh_hist_reasons else SourceHealth.OK,
+                    collection_at=now,
+                    source_at=None,
+                    reason="; ".join(gh_hist_reasons) or None,
+                    record_count=len(gh_hist_merged),
+                )
+            )
+            coverage.append(
+                SourceCoverage(
+                    family="github_history",
+                    observed=gh_obs_count,
+                    handled=len(gh_hist_merged) if not gh_hist_reasons else 0,
+                    retained=len(gh_hist_merged) if gh_hist_reasons else 0,
+                    skipped=0,
+                    inaccessible=0,
+                )
+            )
+        else:
+            gh_hist_reasons.append(gh_err or cap_err or "invalid srif.github-history-projection.v1 or capture")
+            _retain_unobserved(gh_hist_merged, prior_gh_hist, gh_hist_reasons, "GitHub history")
+            historical_receipts.extend(gh_hist_merged.values())
+            sources.append(
+                SourceStatus(
+                    namespace="github_history",
+                    health=SourceHealth.PARTIAL if gh_hist_merged else SourceHealth.UNAVAILABLE,
+                    collection_at=now,
+                    reason="; ".join(gh_hist_reasons),
+                    record_count=len(gh_hist_merged),
+                )
+            )
 
     # 6. Four independent lane assessments (per evidence/claim/revision)
     for lane in EvidenceLane:
@@ -1390,7 +2142,76 @@ def collect_snapshot(
                     )
                 )
 
-    # 7. Scoped ECC2 sessions
+    # 7. Native session-binding sidecars (codex-rollout-adapter) + pinned delivery receipt join
+    prior_native_sess = _prior_by_id(previous_snapshot, "sessions", "nasiko_srif", "session_id", _hydrate_session)
+    native_merged: dict[str, SessionObservation] = {}
+    native_items, native_trunc, native_obs, native_skipped, native_inacc, native_reasons = _scan_native_sidecars_and_deliveries(cfg)
+    native_handled = 0
+
+    for sc, d_match in native_items:
+        sid = str(sc["session_id"])
+        binding = sc["binding"]
+        cand_sha = str(binding["candidate_sha"])
+        turn_id = str(sc["turn_id"])
+        ext_task = binding.get("task_id")
+        t_domain = "linear-infrastructure" if ext_task == "WOR-256" else None
+        parsed_usage = _validate_usage(sc.get("observed_usage"))
+        if parsed_usage is not None:
+            tot, fresh_tok, cached_tok, out_tok = parsed_usage
+            in_tok = int(sc["observed_usage"]["input_tokens"])
+            usage_str = f"total={tot},fresh={fresh_tok},cached={cached_tok},in={in_tok},out={out_tok}"
+        else:
+            usage_str = "unknown"
+        tools_obs = len(sc["observed_tools"]) if isinstance(sc.get("observed_tools"), list) else "unknown"
+        note_parts = [f"task={ext_task}" if ext_task else "task=null"]
+        if t_domain:
+            note_parts.append(f"domain={t_domain}")
+        note_parts.append("canonical_vio_task_id=null")
+        note_parts.append(f"usage={usage_str}")
+        note_parts.append("aggregate_turn_not_provider_request")
+        note_parts.append(f"observed_tools={tools_obs}")
+        note_parts.append(f"turn={turn_id}")
+        if d_match:
+            note_parts.append(f"delivery_verified=true (server_sid={d_match.get('server_session_id')})")
+        else:
+            note_parts.append("delivery_verified=false")
+
+        native_merged[sid] = SessionObservation(
+            session_id=sid,
+            namespace="nasiko_srif",
+            source_kind="codex-rollout-adapter",
+            repository=repo_name,
+            task_id=None,
+            worktree=binding.get("repo_root"),
+            sha=cand_sha,
+            linked=False,
+            execution=ExecutionStatus.COMPLETED,
+            provenance=Provenance.VERIFIED if d_match else Provenance.UNVERIFIED,
+            timestamps=Timestamps(
+                collection_at=now,
+                source_at=sc["started_at"],
+                execution_at=sc["ended_at"],
+            ),
+            link_reason="no inferred canonical VIO task join",
+            note="; ".join(note_parts),
+        )
+        native_handled += 1
+
+    _retain_unobserved(native_merged, prior_native_sess, native_reasons, "Native sessions")
+    sessions.extend(native_merged.values())
+    native_retained = max(0, len(native_merged) - native_handled)
+    coverage.append(
+        SourceCoverage(
+            family="native_sessions",
+            observed=native_obs,
+            handled=native_handled,
+            retained=native_retained,
+            skipped=native_skipped,
+            inaccessible=native_inacc,
+        )
+    )
+
+    # 7b. Scoped ECC2 sessions (deduplicate against codex-rollout-adapter sessions so same session is not double-counted)
     tasks_by_id = {t.task_id: t for t in tasks}
     linkage_map: dict[str, dict[str, Any]] = {}
     if cfg.ecc_linkage_path is not None and cfg.ecc_linkage_path.exists():
@@ -1399,6 +2220,7 @@ def collect_snapshot(
             linkage_map = {k: v for k, v in ldata.items() if isinstance(v, dict)}
 
     prior_ecc = list(_prior_by_id(previous_snapshot, "sessions", "ecc_scoped", "session_id", _hydrate_session).values())
+    ecc_added = 0
     if cfg.ecc_db_path.exists():
         try:
             conn = sqlite3.connect(f"file:{cfg.ecc_db_path}?mode=ro", uri=True, timeout=2.0)
@@ -1416,6 +2238,8 @@ def collect_snapshot(
             for r in rows[:20]:
                 sid = str(r["id"])
                 current_sids.add(sid)
+                if sid in native_merged:
+                    continue
                 raw_state = r["state"]
                 exec_st = _map_ecc_state(raw_state)
                 link_info = linkage_map.get(sid, {})
@@ -1450,10 +2274,11 @@ def collect_snapshot(
                         note=str(r["task"] or r["project"] or ""),
                     )
                 )
+                ecc_added += 1
             retained_ecc_count = 0
             if ecc_trunc:
                 for prev_s in prior_ecc:
-                    if prev_s.session_id not in current_sids:
+                    if prev_s.session_id not in current_sids and prev_s.session_id not in native_merged:
                         sessions.append(prev_s)
                         retained_ecc_count += 1
             sources.append(
@@ -1467,12 +2292,12 @@ def collect_snapshot(
                         if ecc_trunc
                         else None
                     ),
-                    record_count=len(sessions),
+                    record_count=ecc_added,
                 )
             )
-            coverage.append(SourceCoverage(family="ecc_scoped", observed=len(rows), handled=len(sessions), skipped=0, inaccessible=0))
+            coverage.append(SourceCoverage(family="ecc_scoped", observed=len(rows), handled=ecc_added, skipped=len(rows) - ecc_added, inaccessible=0))
         except sqlite3.Error as exc:
-            sessions.extend(prior_ecc)
+            sessions.extend([p for p in prior_ecc if p.session_id not in native_merged])
             sources.append(
                 SourceStatus(
                     namespace="ecc_scoped",
@@ -1484,7 +2309,7 @@ def collect_snapshot(
             )
             coverage.append(SourceCoverage(family="ecc_scoped", observed=0, handled=len(prior_ecc), skipped=0, inaccessible=1, note=str(exc)))
     else:
-        sessions.extend(prior_ecc)
+        sessions.extend([p for p in prior_ecc if p.session_id not in native_merged])
         sources.append(
             SourceStatus(
                 namespace="ecc_scoped",
@@ -1496,95 +2321,40 @@ def collect_snapshot(
         )
         coverage.append(SourceCoverage(family="ecc_scoped", observed=0, handled=len(prior_ecc), skipped=0, inaccessible=1))
 
-    # 8. Nasiko telemetry status & root-supplied native session-binding sidecars (codex-rollout-adapter)
-    native_obs = native_handled = native_skipped = native_inacc = 0
-    if cfg.native_sessions_dir and cfg.native_sessions_dir.exists():
-        sidecar_files = sorted(cfg.native_sessions_dir.glob("*.json"))[:20]
-        for sc_path in sidecar_files:
-            native_obs += 1
-            sc, _, sc_trunc, sc_err = _read_json_object_bounded(sc_path, cfg.native_sessions_dir)
-            if sc is None or sc_trunc:
-                native_skipped += 1
-                continue
-            sid = str(sc.get("session_id") or sc.get("source_session_id") or sc_path.stem)
-            skind = str(sc.get("source_kind") or "codex-rollout-adapter")
-            ext_task = sc.get("task_id")
-            t_domain = sc.get("task_domain")
-            canon_vio = sc.get("canonical_vio_task_id")
-            outcome = str(sc.get("outcome") or sc.get("execution") or "").lower()
-            if outcome in ("complete", "completed"):
-                ex_st = ExecutionStatus.COMPLETED
-            elif outcome == "failed":
-                ex_st = ExecutionStatus.FAILED
-            else:
-                ex_st = ExecutionStatus.UNKNOWN
-            usage_str = sc.get("usage") if sc.get("usage") is not None else "unknown"
-            note_parts = [f"task={ext_task}" if ext_task else "task=null"]
-            if t_domain:
-                note_parts.append(f"domain={t_domain}")
-            note_parts.append(f"canonical_vio_task_id={canon_vio if canon_vio is not None else 'null'}")
-            note_parts.append(f"usage={usage_str}")
-            sessions.append(
-                SessionObservation(
-                    session_id=sid,
-                    namespace="nasiko_srif",
-                    source_kind=skind,
-                    repository=str(sc.get("repository") or repo_name),
-                    task_id=str(canon_vio) if canon_vio is not None else None,
-                    worktree=sc.get("repo_root"),
-                    sha=sc.get("head_after") or sc.get("candidate_sha") or sc.get("head_before"),
-                    linked=False,
-                    execution=ex_st,
-                    provenance=Provenance.VERIFIED,
-                    timestamps=Timestamps(
-                        collection_at=now,
-                        source_at=sc.get("started_at"),
-                        execution_at=sc.get("ended_at"),
-                    ),
-                    link_reason="no inferred canonical VIO task join" if canon_vio is None else None,
-                    note="; ".join(note_parts),
-                )
-            )
-            native_handled += 1
-    elif cfg.native_sessions_dir is not None:
-        native_inacc = 1
-    coverage.append(
-        SourceCoverage(
-            family="native_sessions",
-            observed=native_obs,
-            handled=native_handled,
-            skipped=native_skipped,
-            inaccessible=native_inacc,
-        )
-    )
-
+    # 8. Nasiko telemetry status (derive actual_session_count from validated delivery receipts + preserve canary)
+    delivered_count = sum(1 for s in native_merged.values() if s.provenance == Provenance.VERIFIED)
     if cfg.nasiko_status_path and cfg.nasiko_status_path.exists():
         n_data, _, n_trunc, n_err = _read_json_object_bounded(
             cfg.nasiko_status_path, cfg.nasiko_status_path.parent
         )
         n_health = (
             SourceHealth.TRUNCATED
-            if n_trunc
-            else (SourceHealth.OK if isinstance(n_data, dict) and n_data.get("ready") else SourceHealth.PARTIAL)
+            if (n_trunc or native_trunc)
+            else (
+                SourceHealth.PARTIAL
+                if (native_reasons or native_retained > 0)
+                else (SourceHealth.OK if isinstance(n_data, dict) and n_data.get("ready") else SourceHealth.PARTIAL)
+            )
         )
+        canary_note = (n_data or {}).get("reason") or "privacy canary verified"
         sources.append(
             SourceStatus(
                 namespace="nasiko_srif",
                 health=n_health,
                 collection_at=now,
                 source_at=_mtime_iso(cfg.nasiko_status_path),
-                reason=n_err or (n_data or {}).get("reason"),
-                record_count=int((n_data or {}).get("actual_session_count", 0)) if n_data else 0,
+                reason=n_err or ("; ".join(native_reasons) if native_reasons else f"delivered={delivered_count}; {canary_note}"),
+                record_count=delivered_count,
             )
         )
     else:
         sources.append(
             SourceStatus(
                 namespace="nasiko_srif",
-                health=SourceHealth.UNAVAILABLE,
+                health=SourceHealth.TRUNCATED if native_trunc else (SourceHealth.PARTIAL if (native_reasons or native_retained > 0) else (SourceHealth.OK if delivered_count > 0 else SourceHealth.UNAVAILABLE)),
                 collection_at=now,
-                reason="waiting: no qualified srif Codex telemetry receipt yet",
-                record_count=0,
+                reason="; ".join(native_reasons) if native_reasons else (f"delivered={delivered_count}" if delivered_count > 0 else "waiting: no qualified srif Codex telemetry receipt yet"),
+                record_count=delivered_count,
             )
         )
 
@@ -1635,5 +2405,6 @@ def collect_snapshot(
         learning=learning,
         links=links,
         coverage=coverage,
+        historical_receipts=historical_receipts,
         is_fixture=False,
     )

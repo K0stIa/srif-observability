@@ -46,7 +46,21 @@ def main() -> int:
         frozen_state_dir=Path(raw_cfg["frozen_state_dir"]) if raw_cfg.get("frozen_state_dir") else None,
         frozen_extras_receipt_path=Path(raw_cfg["frozen_extras_receipt_path"]) if raw_cfg.get("frozen_extras_receipt_path") else None,
         pr149_archive_path=Path(raw_cfg["pr149_archive_path"]) if raw_cfg.get("pr149_archive_path") else None,
+        c000_receipt_path=Path(raw_cfg["c000_receipt_path"]) if raw_cfg.get("c000_receipt_path") else None,
+        fleet_runtime_receipt_path=Path(raw_cfg["fleet_runtime_receipt_path"]) if raw_cfg.get("fleet_runtime_receipt_path") else None,
         native_sessions_dir=Path(raw_cfg["native_sessions_dir"]) if raw_cfg.get("native_sessions_dir") else None,
+        native_delivery_dir=Path(raw_cfg["native_delivery_dir"]) if raw_cfg.get("native_delivery_dir") else None,
+        frozen_extras_receipt_sha256=raw_cfg.get("frozen_extras_receipt_sha256"),
+        c000_receipt_sha256=raw_cfg.get("c000_receipt_sha256"),
+        fleet_runtime_receipt_sha256=raw_cfg.get("fleet_runtime_receipt_sha256"),
+        native_delivery_receipt_sha256=raw_cfg.get("native_delivery_receipt_sha256"),
+        github_history_projection_path=Path(raw_cfg["github_history_projection_path"]) if raw_cfg.get("github_history_projection_path") else None,
+        github_history_capture_path=Path(raw_cfg["github_history_capture_path"]) if raw_cfg.get("github_history_capture_path") else None,
+        github_history_projection_sha256=raw_cfg.get("github_history_projection_sha256"),
+        github_history_capture_sha256=raw_cfg.get("github_history_capture_sha256"),
+        board_capture_path=Path(raw_cfg["board_capture_path"]) if raw_cfg.get("board_capture_path") else None,
+        board_capture_result_path=Path(raw_cfg["board_capture_result_path"]) if raw_cfg.get("board_capture_result_path") else None,
+        board_expected_project_id=raw_cfg.get("board_expected_project_id"),
     )
 
     publisher = SnapshotPublisher(args.publish_dir)
@@ -58,6 +72,8 @@ def main() -> int:
             prev_snap = None
 
     try:
+        from srif_obs.collectors import project_native_sessions_to_ecc_db
+        project_native_sessions_to_ecc_db(cfg)
         snapshot = collect_snapshot(cfg, previous_snapshot=prev_snap)
         frozen_proj = None
         if cfg.frozen_state_dir:
@@ -79,7 +95,23 @@ def main() -> int:
                         (json.dumps(frozen_rec, indent=2) + "\n").encode("utf-8"),
                         mode=0o644,
                     )
-        html_out = render_dashboard_html(snapshot.to_dict(), {"ok": True}, frozen_projection=frozen_proj)
+        c000_doc = None
+        if cfg.c000_receipt_path and cfg.c000_receipt_path.exists():
+            from srif_obs.frozen_importer import _atomic_write_bytes
+            c000_raw = cfg.c000_receipt_path.read_bytes()
+            c000_doc = json.loads(c000_raw.decode("utf-8"))
+            args.publish_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(args.publish_dir / "c000-receipt.json", c000_raw, mode=0o644)
+            blobs_src = cfg.c000_receipt_path.parent / "blobs"
+            blobs_link = args.publish_dir / "c000-blobs"
+            if blobs_src.exists() and not blobs_link.exists():
+                blobs_link.symlink_to(blobs_src)
+        html_out = render_dashboard_html(
+            snapshot.to_dict(),
+            {"ok": True},
+            frozen_projection=frozen_proj,
+            c000_receipt=c000_doc,
+        )
         publisher.publish_success(snapshot, html_out)
     except Exception as exc:
         publisher.publish_failure(utc_now_iso(), f"{type(exc).__name__}: {exc}")

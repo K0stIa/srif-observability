@@ -109,10 +109,11 @@ class TaskObservation:
     applicability: Applicability
     provenance: Provenance
     timestamps: Timestamps
-    canonical_state: str
+    canonical_state: str | None
     pr_number: int | None = None
     card_number: int | None = None
     missing_reasons: dict[str, str] = field(default_factory=dict)
+    source_observation: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -209,6 +210,25 @@ class SourceCoverage:
 
 
 @dataclass(frozen=True)
+class HistoricalReceipt:
+    receipt_id: str
+    namespace: str
+    record_type: str
+    role: str
+    author: str | None
+    repository: str
+    issue_node_id: str
+    pull_request_node_id: str | None
+    source_url: str
+    body_sha256: str
+    body_byte_length: int
+    provenance: Provenance
+    timestamps: Timestamps
+    canonical_status: str | None = None
+    note: str | None = None
+
+
+@dataclass(frozen=True)
 class Snapshot:
     version: str
     id: str
@@ -225,6 +245,7 @@ class Snapshot:
     learning: list[LearningProposal]
     links: dict[str, str]
     coverage: list[SourceCoverage] = field(default_factory=list)
+    historical_receipts: list[HistoricalReceipt] = field(default_factory=list)
     is_fixture: bool = False
 
     def to_dict(self) -> dict[str, Any]:

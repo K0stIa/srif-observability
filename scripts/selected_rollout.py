@@ -348,6 +348,8 @@ def _event(projection, turn, agent_name):
                        "llm_calls": calls, "tool_calls": []}, capture_policy="metadata_only")
     sidecar = dict(schema="srif.selected-rollout.v1", binding=projection["binding"], source=projection["source"],
                    session_id=session, turn_id=turn_id, event_id=event_id, event_sha256=_digest(event),
+                   source_kind="codex-rollout-adapter",
+                   started_at=turn["start"][0], ended_at=turn["end"][0],
                    quality=quality, observed_usage=usage, observed_model=turn["model"],
                    observed_provider=projection["provider"], observed_tools=list(turn["tools"].values()))
     return event, sidecar

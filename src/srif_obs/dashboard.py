@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -32,7 +33,10 @@ def _safe_url(url: str | None) -> str | None:
     return None
 
 
-def _render_frozen_drilldown(frozen_projection: dict[str, Any] | None) -> str:
+def _render_frozen_drilldown(
+    frozen_projection: dict[str, Any] | None,
+    c000_receipt: dict[str, Any] | None = None,
+) -> str:
     if not frozen_projection:
         return ""
     fams = frozen_projection.get("families", {})
@@ -87,6 +91,16 @@ def _render_frozen_drilldown(frozen_projection: dict[str, Any] | None) -> str:
             "</tr>"
         )
 
+    c000_blobs_by_job: dict[str, list[tuple[str, str]]] = {}
+    if isinstance(c000_receipt, dict):
+        for art in c000_receipt.get("artifacts", []):
+            if isinstance(art, dict) and art.get("verified") is True:
+                jid = str(art.get("job_id") or "")
+                sha = str(art.get("observed_sha256") or "")
+                fname = Path(str(art.get("path") or "")).name
+                if jid and sha:
+                    c000_blobs_by_job.setdefault(jid, []).append((fname, sha))
+
     c000_rows: list[str] = []
     for batch in c000.get("batches", []):
         bid = batch.get("binding", {}).get("values", {}).get("batch_id")
@@ -94,15 +108,23 @@ def _render_frozen_drilldown(frozen_projection: dict[str, Any] | None) -> str:
             jv = job.get("values", {})
             meta = jv.get("meta", {})
             ate = jv.get("ate", {})
+            jid = str(jv.get("job_id") or "")
+            job_links = c000_blobs_by_job.get(jid, [])
+            links_html = " ".join(
+                f'<a href="/c000-blob/{_esc(sha)}">{_esc(fn)}</a>' for fn, sha in job_links[:4]
+            ) or "-"
+            if len(job_links) > 4:
+                links_html += f" (+{len(job_links) - 4})"
             c000_rows.append(
                 "<tr>"
                 f"<td><code>{_esc(bid)}</code></td>"
-                f"<td><code>{_esc(jv.get('job_id'))}</code></td>"
+                f"<td><code>{_esc(jid)}</code></td>"
                 f"<td><code>{_esc(jv.get('source_variant'))}</code></td>"
                 f"<td><code>{_esc(meta.get('seq'))}</code></td>"
                 f"<td><code>{_esc(jv.get('success'))}</code></td>"
                 f"<td><code>{_esc(ate.get('rmse'))}</code></td>"
                 f"<td><code>{_esc(ate.get('matched'))}/{_esc(ate.get('total'))}</code></td>"
+                f"<td>{links_html}</td>"
                 f"<td><code>{_esc(job.get('json_pointer'))}</code></td>"
                 "</tr>"
             )
@@ -128,6 +150,7 @@ def _render_frozen_drilldown(frozen_projection: dict[str, Any] | None) -> str:
   <p class="muted">
     Full JSON: <a href="/frozen-projection.json">/frozen-projection.json</a> |
     <a href="/frozen-receipt.json">/frozen-receipt.json</a> |
+    <a href="/c000-receipt.json">/c000-receipt.json</a> |
     Identities: <code>{_esc(cov.get('artifact_identities'))}</code> |
     Fixed-Camera Arms: <code>{len(fixed_rows)}</code> |
     Model-AB Sequences: <code>{len(ab_rows)}</code> |
@@ -155,8 +178,51 @@ def _render_frozen_drilldown(frozen_projection: dict[str, Any] | None) -> str:
 
   <h3>C000 Compiled Evidence ({len(c000_rows)} Jobs; C000_REPLAY_ONLY, authorizing=False)</h3>
   <table>
-    <thead><tr><th>Batch</th><th>Job ID</th><th>Variant</th><th>Seq</th><th>Success</th><th>ATE RMSE</th><th>Matched/Total</th><th>Locator</th></tr></thead>
+    <thead><tr><th>Batch</th><th>Job ID</th><th>Variant</th><th>Seq</th><th>Success</th><th>ATE RMSE</th><th>Matched/Total</th><th>Originals</th><th>Locator</th></tr></thead>
     <tbody>{''.join(c000_rows)}</tbody>
+  </table>
+"""
+
+
+def _render_github_history(snapshot_dict: dict[str, Any]) -> str:
+    recs = snapshot_dict.get("historical_receipts") or []
+    sources = snapshot_dict.get("sources") or []
+    gh_src = next((s for s in sources if isinstance(s, dict) and s.get("namespace") == "github_history"), None)
+    if not recs and not gh_src:
+        return ""
+    rows: list[str] = []
+    for rec in recs:
+        if not isinstance(rec, dict):
+            continue
+        ts = rec.get("timestamps") or {}
+        url = _safe_url(rec.get("source_url"))
+        link_cell = f'<a href="{url}">{_esc(rec.get("receipt_id"))}</a>' if url else _esc(rec.get("receipt_id"))
+        rows.append(
+            "<tr>"
+            f"<td>{link_cell}</td>"
+            f"<td><code>{_esc(rec.get('record_type'))}</code> / <code>{_esc(rec.get('role'))}</code></td>"
+            f"<td><code>{_esc(rec.get('author'))}</code></td>"
+            f"<td><code>{_esc(ts.get('source_at'))}</code></td>"
+            f"<td><code>{_esc(str(rec.get('body_sha256') or '')[:12])}</code> ({_esc(rec.get('body_byte_length'))}B)</td>"
+            f"<td><span class=\"pill {_esc(rec.get('provenance'))}\">{_esc(rec.get('provenance'))}</span></td>"
+            f"<td>{_esc(rec.get('note') or '-')}</td>"
+            "</tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="7" class="muted">No verified historical receipts.</td></tr>')
+    src_health = _esc((gh_src or {}).get("health") or "unknown")
+    src_reason = _esc((gh_src or {}).get("reason") or "none")
+    return f"""
+  <h2>Historical Receipts (GitHub Issue #147 / PR #149)</h2>
+  <p class="muted">
+    Source Health: <span class="pill {src_health}">{src_health}</span> |
+    Reason: <code>{src_reason}</code> |
+    Canonical Project/Item/Status and native Blade heartbeat/execution remain <code>null</code>;
+    docs path: <code>docs/super-board/runs/issue-147-qa-v9</code>.
+  </p>
+  <table>
+    <thead><tr><th>Comment ID</th><th>Type / Role</th><th>Author</th><th>Source Time</th><th>Body SHA256 (Bytes)</th><th>Provenance</th><th>Note</th></tr></thead>
+    <tbody>{''.join(rows)}</tbody>
   </table>
 """
 
@@ -165,6 +231,7 @@ def render_dashboard_html(
     snapshot_dict: dict[str, Any],
     status_dict: dict[str, Any] | None = None,
     frozen_projection: dict[str, Any] | None = None,
+    c000_receipt: dict[str, Any] | None = None,
 ) -> str:
     """Render static HTML for SRIF Home from a snapshot dictionary."""
     profile = snapshot_dict.get("profile", {})
@@ -208,7 +275,7 @@ def render_dashboard_html(
         task_rows.append(
             "<tr>"
             f"<td><strong>{_esc(t.get('task_id'))}</strong></td>"
-            f"<td><code>{_esc(t.get('canonical_state'))}</code></td>"
+            f"<td><code>{_esc(t.get('canonical_state') if t.get('canonical_state') is not None else 'unknown')}</code></td>"
             f"<td><span class=\"pill {_esc(t.get('execution'))}\">{_esc(t.get('execution'))}</span></td>"
             f"<td><span class=\"pill {app}\">{app}</span></td>"
             f"<td><code>{tested}</code> vs <code>{curr}</code></td>"
@@ -354,7 +421,8 @@ def render_dashboard_html(
     <thead><tr><th>Namespace</th><th>Health</th><th>Records</th><th>Source Timestamp</th><th>Reason</th></tr></thead>
     <tbody>{''.join(source_rows)}</tbody>
   </table>
-  {_render_frozen_drilldown(frozen_projection)}
+  {_render_frozen_drilldown(frozen_projection, c000_receipt)}
+  {_render_github_history(snapshot_dict)}
 </div>
 </body>
 </html>

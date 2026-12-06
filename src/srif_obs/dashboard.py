@@ -1,4 +1,4 @@
-"""Static SRIF Home HTML renderer with strict XSS escaping and URL allowlist."""
+"""SRIF Home HTML renderer with strict XSS escaping and URL allowlist."""
 
 from __future__ import annotations
 
@@ -307,7 +307,7 @@ def render_dashboard_html(
     frozen_projection: dict[str, Any] | None = None,
     c000_receipt: dict[str, Any] | None = None,
 ) -> str:
-    """Render static HTML for SRIF Home from a snapshot dictionary."""
+    """Render SRIF Home from preserved observations and optional read-time status."""
     profile = snapshot_dict.get("profile", {})
     sources = snapshot_dict.get("sources", [])
     tasks = snapshot_dict.get("tasks", [])
@@ -315,6 +315,11 @@ def render_dashboard_html(
     assessments = snapshot_dict.get("assessments", [])
     links = snapshot_dict.get("links", {})
     status_dict = status_dict or {}
+    freshness = status_dict.get("freshness") or {}
+    source_freshness = {
+        row["namespace"]: row for row in freshness.get("sources", [])
+        if isinstance(row, dict) and isinstance(row.get("namespace"), str)
+    }
 
     nasiko_url = _safe_url(links.get("nasiko"))
     ecc_url = _safe_url(links.get("ecc"))
@@ -331,12 +336,23 @@ def render_dashboard_html(
     source_rows = []
     for src in sources:
         health = _esc(src.get("health"))
+        capture = source_freshness.get(src.get("namespace"))
+        capture_cell = "Not an operational capture clock"
+        if capture:
+            capture_state = _esc(capture.get("state"))
+            capture_age = capture.get("age_seconds")
+            capture_cell = (
+                f'<span class="pill {capture_state}">{capture_state}</span> '
+                f'{_esc(str(capture_age) + "s" if capture_age is not None else "age unknown")}'
+                f'<br><small>{_esc(capture.get("reason") or "capture age within limit")}</small>'
+            )
         source_rows.append(
             "<tr>"
             f"<td><code>{_esc(src.get('namespace'))}</code></td>"
             f"<td><span class=\"pill {health}\">{health}</span></td>"
             f"<td>{_esc(src.get('record_count'))}</td>"
             f"<td><code>{_esc(src.get('source_at'))}</code></td>"
+            f"<td>{capture_cell}</td>"
             f"<td>{_esc(src.get('reason') or '-')}</td>"
             "</tr>"
         )
@@ -435,9 +451,24 @@ def render_dashboard_html(
     staged = profile.get("staged_revisions", {})
     status_ok = status_dict.get("ok", True)
     status_banner = (
-        '<div class="banner ok">Collector status: OK (read-only atomic snapshot)</div>'
+        '<div class="banner">Last collection completed. Source availability and capture age are shown separately.</div>'
         if status_ok
         else f'<div class="banner warn">Collector degraded (retained last good snapshot): {_esc(status_dict.get("error"))}</div>'
+    )
+    freshness_state = freshness.get("state", "unknown")
+    freshness_messages = {
+        "fresh": "Published observations and operational capture clocks are within the age limit.",
+        "expired": "Snapshot expired. Displayed rows are retained observations; current task or agent state is not established.",
+        "unknown": "Snapshot age is unknown. A missing, invalid or future timestamp cannot establish current state.",
+        "unavailable": "Snapshot unavailable. Current task or agent state is not established.",
+        "degraded": "Observation availability is degraded. A collector failure, mismatched publication status or stale/unavailable source prevents a current-state claim.",
+    }
+    freshness_message = freshness_messages.get(freshness_state, freshness_messages["unknown"])
+    freshness_banner = (
+        f'<div class="banner {"ok" if freshness.get("observation_ready") else "warn"}" role="status">'
+        f'<strong>Observation state: {_esc(freshness_state)}.</strong> {_esc(freshness_message)} '
+        f'Checked: <code>{_esc(freshness.get("evaluated_at"))}</code>. '
+        '<a href="/freshness.json">Age details</a>. Evidence verdicts and native execution clocks are unchanged.</div>'
     )
 
     return f"""<!DOCTYPE html>
@@ -445,6 +476,7 @@ def render_dashboard_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="60">
 <title>SRIF Observability Home</title>
 <style>
   :root {{ --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; --border:#334155; }}
@@ -467,8 +499,8 @@ def render_dashboard_html(
   th {{ background: #162032; color: var(--muted); font-weight: 600; }}
   code {{ font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.85em; }}
   .pill {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; background: #334155; }}
-  .pill.ok, .pill.completed, .pill.current, .pill.verified, .pill.VERIFIED {{ background: rgba(34,197,94,0.2); color: #86efac; }}
-  .pill.partial, .pill.historical, .pill.stale, .pill.INCONCLUSIVE, .pill.unverified {{ background: rgba(245,158,11,0.2); color: #fde68a; }}
+  .pill.ok, .pill.fresh, .pill.completed, .pill.current, .pill.verified, .pill.VERIFIED {{ background: rgba(34,197,94,0.2); color: #86efac; }}
+  .pill.partial, .pill.historical, .pill.stale, .pill.expired, .pill.unknown, .pill.INCONCLUSIVE, .pill.unverified {{ background: rgba(245,158,11,0.2); color: #fde68a; }}
   .pill.unavailable, .pill.failed, .pill.NOT_VERIFIED, .pill.conflicting {{ background: rgba(239,68,68,0.2); color: #fca5a5; }}
   .muted {{ color: var(--muted); }}
 </style>
@@ -487,6 +519,7 @@ def render_dashboard_html(
     <nav class="nav">{''.join(nav_links)}</nav>
   </header>
 
+  {freshness_banner}
   {status_banner}
 
   <div class="grid">
@@ -494,6 +527,8 @@ def render_dashboard_html(
       <h3>Snapshot Metadata</h3>
       <p><strong>ID:</strong> <code>{_esc(snapshot_dict.get('id'))}</code></p>
       <p><strong>Generated:</strong> <code>{_esc(snapshot_dict.get('generated_at'))}</code></p>
+      <p><strong>Publication age:</strong> {_esc((freshness.get('snapshot') or {}).get('age_seconds'))} seconds |
+        <strong>Age limit:</strong> {_esc((freshness.get('snapshot') or {}).get('max_age_seconds'))} seconds</p>
       <p><strong>Infra Commit:</strong> <code>{_esc((snapshot_dict.get('infra_commit') or '')[:12] or 'null')}</code></p>
     </div>
     <div class="card">
@@ -525,8 +560,10 @@ def render_dashboard_html(
   </table>
 
   <h2>Source Health</h2>
+  <p class="muted">Operational age uses the successful source capture timestamp, not the latest collection attempt.
+    Capture age is not a native execution or heartbeat clock. Historical evidence timestamps do not expire scientific conclusions.</p>
   <table>
-    <thead><tr><th>Namespace</th><th>Health</th><th>Records</th><th>Source Timestamp</th><th>Reason</th></tr></thead>
+    <thead><tr><th>Namespace</th><th>Health</th><th>Records</th><th>Source Timestamp</th><th>Capture Age</th><th>Reason</th></tr></thead>
     <tbody>{''.join(source_rows)}</tbody>
   </table>
   {_render_frozen_drilldown(frozen_projection, c000_receipt)}

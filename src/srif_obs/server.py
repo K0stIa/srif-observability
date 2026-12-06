@@ -1,12 +1,17 @@
-"""Strict allowlist GET/HEAD static server for published SRIF observability files."""
+"""Strict allowlist GET/HEAD views over published SRIF observability files."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+from typing import Callable
+
+from .dashboard import render_dashboard_html
+from .freshness import DEFAULT_MAX_AGE_SECONDS, assess_freshness
 
 
 ALLOWED_ROUTES: dict[str, tuple[str, str]] = {
@@ -35,8 +40,16 @@ SECURITY_HEADERS = {
 }
 
 
-def make_handler(publish_dir: Path) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    publish_dir: Path,
+    *,
+    max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
+    clock: Callable[[], datetime] | None = None,
+) -> type[BaseHTTPRequestHandler]:
     resolved_dir = publish_dir.resolve()
+    # Validate configuration before starting a listening server.
+    assess_freshness(None, None, max_age_seconds=max_age_seconds)
+    current_time = clock or (lambda: datetime.now(timezone.utc))
 
     class ReadOnlyHandler(BaseHTTPRequestHandler):
         server_version = "srif-obs-readonly/0.1"
@@ -47,6 +60,49 @@ def make_handler(publish_dir: Path) -> type[BaseHTTPRequestHandler]:
         def _send_security_headers(self) -> None:
             for k, v in SECURITY_HEADERS.items():
                 self.send_header(k, v)
+
+        def _published_json(self, filename: str) -> dict | None:
+            target = (resolved_dir / filename).resolve()
+            if target.parent != resolved_dir:
+                return None
+            try:
+                value = json.loads(target.read_text(encoding="utf-8"))
+                return value if isinstance(value, dict) else None
+            except (OSError, ValueError, UnicodeError):
+                return None
+
+        def _serve_observation_view(self, path: str, send_body: bool) -> None:
+            snapshot = self._published_json("snapshot.json")
+            status = self._published_json("status.json")
+            freshness = assess_freshness(snapshot, status, now=current_time(),
+                                         max_age_seconds=max_age_seconds)
+            view_status = dict(status or {"ok": False, "error": "collector_status_unavailable"})
+            view_status["freshness"] = freshness
+            view_status["observation_ready"] = freshness["observation_ready"]
+            response_status = HTTPStatus.OK
+            if path in {"/", "/index.html"}:
+                data = render_dashboard_html(
+                    snapshot or {}, view_status,
+                    frozen_projection=self._published_json("frozen-projection.json"),
+                    c000_receipt=self._published_json("c000-receipt.json"),
+                ).encode("utf-8")
+                content_type = "text/html; charset=utf-8"
+            else:
+                payload = freshness if path == "/freshness.json" else view_status
+                data = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+                content_type = "application/json; charset=utf-8"
+                if path == "/healthz" and not freshness["observation_ready"]:
+                    response_status = HTTPStatus.SERVICE_UNAVAILABLE
+                elif path == "/status.json" and status is None:
+                    response_status = HTTPStatus.SERVICE_UNAVAILABLE
+            self.send_response(response_status)
+            self._send_security_headers()
+            self.send_header("X-SRIF-Observation-State", freshness["state"])
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if send_body:
+                self.wfile.write(data)
 
         def _serve_c000_blob(self, blob_hex: str, send_body: bool) -> None:
             receipt_path = (resolved_dir / "c000-receipt.json").resolve()
@@ -110,6 +166,9 @@ def make_handler(publish_dir: Path) -> type[BaseHTTPRequestHandler]:
 
         def _handle_read(self, send_body: bool) -> None:
             path = self.path.split("?", 1)[0]
+            if path in {"/", "/index.html", "/status.json", "/healthz", "/freshness.json"}:
+                self._serve_observation_view(path, send_body)
+                return
             blob_match = _BLOB_ROUTE_RE.fullmatch(path)
             if blob_match:
                 self._serve_c000_blob(blob_match.group(1), send_body)
@@ -173,8 +232,9 @@ def make_handler(publish_dir: Path) -> type[BaseHTTPRequestHandler]:
     return ReadOnlyHandler
 
 
-def serve_forever(publish_dir: Path, host: str = "127.0.0.1", port: int = 18443) -> None:
-    httpd = ThreadingHTTPServer((host, port), make_handler(publish_dir))
+def serve_forever(publish_dir: Path, host: str = "127.0.0.1", port: int = 18443,
+                  max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS) -> None:
+    httpd = ThreadingHTTPServer((host, port), make_handler(publish_dir, max_age_seconds=max_age_seconds))
     httpd.serve_forever()
 
 
@@ -184,5 +244,8 @@ if __name__ == "__main__":
     parser.add_argument("--publish-dir", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18443)
+    parser.add_argument("--max-age-seconds", type=int, default=DEFAULT_MAX_AGE_SECONDS,
+                        help="Maximum publication/operational capture age (default: 900 seconds)")
     args = parser.parse_args()
-    serve_forever(args.publish_dir, host=args.host, port=args.port)
+    serve_forever(args.publish_dir, host=args.host, port=args.port,
+                  max_age_seconds=args.max_age_seconds)

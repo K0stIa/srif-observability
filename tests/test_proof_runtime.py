@@ -129,6 +129,39 @@ class ProofRuntimeTests(unittest.TestCase):
                 self.assertEqual(rows[0].source_observation, prior.source_observation)
                 self.assertIn("retained", rows[0].missing_reasons)
 
+    def test_legacy_reporter_survives_projection_and_cache_without_modern_claims(self):
+        for reporter in (None, "", "native response model (legacy)", "m" * 256):
+            with self.subTest(reporter=reporter):
+                row = fixture_record()
+                keep = ("issue", "base_sha", "head_sha", "model", "conversation_id", "verdict", "dossier_sha256")
+                row["review"] = {key: row["review"][key] for key in keep}
+                row["review"].update(model_reporter=reporter, raw_text=PRIVATE)
+                available = {"review_identity_matches", "dossier_identity_matches", "dossier_sha256_matches"}
+                row["byte_bindings"] = {key: True if key in available else None for key in m.BINDING_KEYS}
+                row["byte_binding_status"] = "partial"
+                self.write_capture(fixture_capture([row], partial=True))
+                rows, status, coverage = self.collect()
+                self.assertEqual((status.health, coverage.handled, coverage.retained), (SourceHealth.PARTIAL, 1, 0))
+                record = rows[0]
+                reported = record.reported_receipts["review"]
+                self.assertEqual(reported["model_reporter"], reporter)
+                self.assertEqual({key: reported[key] for key in keep}, {key: row["review"][key] for key in keep})
+                for field in ("replay", "run_id", "execution_status", "binding_sha256", "ticket_sha256"):
+                    self.assertIsNone(reported[field])
+                self.assertEqual(record.byte_bindings, row["byte_bindings"])
+                self.assertEqual(record.byte_binding_status, "partial")
+                self.assertIsNone(record.timestamps.execution_at)
+                cached = asdict(record)
+                restored = m.hydrate_runtime(cached)
+                self.assertIsNotNone(restored)
+                self.assertEqual(restored.reported_receipts["review"], reported)
+                self.assertNotIn(PRIVATE, json.dumps(asdict(restored)))
+        for invalid in ("m" * 257, "line\nbreak", ["model"]):
+            with self.subTest(invalid=invalid):
+                corrupted = deepcopy(cached)
+                corrupted["reported_receipts"]["review"]["model_reporter"] = invalid
+                self.assertIsNone(m.hydrate_runtime(corrupted))
+
     def test_partial_missing_companions_preserve_coherent_prior_not_new_revision_splice(self):
         self.write_capture(fixture_capture([fixture_record(), fixture_record("WOR-222")]))
         priors = {row.record_id: row for row in self.collect()[0]}

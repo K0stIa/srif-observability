@@ -221,7 +221,10 @@ def _review(raw: Any, scope: ProofScope) -> dict[str, Any] | None:
     if raw is None:
         return None
     _need(isinstance(raw, dict), "invalid_review_receipt")
-    clean = {"issue": _issue(raw.get("issue"), scope)}
+    reporter = raw.get("model_reporter")
+    _need(reporter is None or (isinstance(reporter, str) and len(reporter) <= 256
+          and all(ord(char) >= 32 and ord(char) != 127 for char in reporter)), "invalid_model_reporter")
+    clean = {"issue": _issue(raw.get("issue"), scope), "model_reporter": reporter}
     clean.update({key: _digest(raw.get(key), 40, key) for key in ("base_sha", "head_sha")})
     clean.update({key: _text(raw.get(key), key, 256)
                   for key in ("run_id", "conversation_id", "model", "execution_status", "verdict")})

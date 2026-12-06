@@ -254,20 +254,26 @@ def completion(data, task, repository):
 
 def review_metadata(data, task):
     row = identity(data, task)
+    reporter = data.get("model_reporter")
+    need(reporter is None or (isinstance(reporter, str) and len(reporter) <= 256
+         and all(ord(character) >= 32 and ord(character) != 127 for character in reporter)),
+         "invalid_model_reporter")
+    row.update(run_id=label(data.get("run_id")), conversation_id=label(data.get("conversation_id")),
+               model=label(data.get("model")), model_reporter=reporter,
+               execution_status=label(data.get("execution_status")), verdict=label(data.get("verdict")),
+               binding_sha256=digest(data.get("binding_sha256"), 64, True),
+               dossier_sha256=digest(data.get("dossier_sha256"), 64, True),
+               ticket_sha256=digest(data.get("ticket_sha256"), 64, True), replay=None)
     replay = data.get("replay")
+    if replay is None:
+        return row
     need(isinstance(replay, dict), "invalid_replay_receipt")
     checkout = replay.get("checkout_clean")
     need(checkout is None or type(checkout) is bool, "invalid_checkout_claim")
     lean = replay.get("lean")
     if lean is not None:
         text(lean, r"Lean[A-Za-z0-9 .,()_:+/\-]*", "invalid_lean_version", 256)
-    row.update(run_id=label(data.get("run_id")), conversation_id=label(data.get("conversation_id")),
-               model=label(data.get("model")), execution_status=label(data.get("execution_status")),
-               verdict=label(data.get("verdict")),
-               binding_sha256=digest(data.get("binding_sha256"), 64, True),
-               dossier_sha256=digest(data.get("dossier_sha256"), 64, True),
-               ticket_sha256=digest(data.get("ticket_sha256"), 64, True),
-               replay={"base_sha": digest(replay.get("base"), optional=True),
+    row.update(replay={"base_sha": digest(replay.get("base"), optional=True),
                        "head_sha": digest(replay.get("head"), optional=True),
                        "run_id": label(replay.get("run_id")), "status": label(replay.get("status")),
                        "exit_code": integer(replay.get("exit_code")), "checkout_clean": checkout,
@@ -319,13 +325,23 @@ def read_record(reader, task, repository, repository_path):
             data = object_json(raw)
             review = review_metadata(data, task)
             comparisons["review_identity_matches"] = same_revision(data, queue)
-            replay = data["replay"]
-            comparisons["replay_identity_matches"] = (
-                replay.get("base") == queue["base_sha"] and replay.get("head") == queue["head_sha"]
-                and replay.get("run_id") == review["run_id"])
+            replay = data.get("replay")
+            declared_log_supported = False
+            if replay is None:
+                missing["replay"] = "reported review has no replay receipt; replay and modern bindings remain unknown"
+            else:
+                comparisons["replay_identity_matches"] = (
+                    replay.get("base") == queue["base_sha"] and replay.get("head") == queue["head_sha"]
+                    and replay.get("run_id") == review["run_id"])
+                declared_log_supported = (review["replay"]["log_name"] == "lean.log"
+                                          and review["replay"]["log_sha256"] is not None)
+                if not declared_log_supported:
+                    missing["replay_log_target"] = "declared replay log is absent or unsupported; no substitute log comparison made"
             dossier_data, request_data, observed_log_sha = None, None, None
-            for name in ("dossier.json", "review.replay.json", "ticket.sha256", "lean.log",
-                         "openhands-lean.log", "qa-source.json"):
+            companion_names = ("dossier.json",) if replay is None else (
+                "dossier.json", "review.replay.json", "ticket.sha256", "lean.log",
+                "openhands-lean.log", "qa-source.json")
+            for name in companion_names:
                 path = parent + name
                 optional = name in ("openhands-lean.log", "qa-source.json")
                 try:
@@ -337,7 +353,8 @@ def read_record(reader, task, repository, repository_path):
                         dossier_data = dossier
                         comparisons["dossier_identity_matches"] = (same_revision(dossier, queue)
                             and dossier.get("repo") in (repository, repository_path))
-                        comparisons["dossier_sha256_matches"] = (artifact["sha256"] == review["dossier_sha256"])
+                        comparisons["dossier_sha256_matches"] = (artifact["sha256"] == review["dossier_sha256"]
+                            if review["dossier_sha256"] is not None else None)
                     elif name == "review.replay.json":
                         binding = object_json(body)
                         request_data = binding
@@ -350,14 +367,18 @@ def read_record(reader, task, repository, repository_path):
                         comparisons["ticket_digest_declaration_matches"] = (declared == review["ticket_sha256"])
                     elif name == "lean.log":
                         observed_log_sha = artifact["sha256"]
-                        comparisons["lean_log_sha256_matches"] = (artifact["sha256"] == review["replay"]["log_sha256"])
+                        comparisons["lean_log_sha256_matches"] = (artifact["sha256"] == review["replay"]["log_sha256"]
+                            if declared_log_supported else None)
                     elif name == "openhands-lean.log":
-                        comparisons["openhands_log_sha256_matches"] = (artifact["sha256"] == review["replay"]["log_sha256"])
+                        comparisons["openhands_log_sha256_matches"] = (artifact["sha256"] == review["replay"]["log_sha256"]
+                            if declared_log_supported else None)
                     else:
                         qa = object_json(body)
                         declared = digest(qa.get("sha256"), 64)
                         comparisons["qa_source_sha256_matches"] = (declared == observed_log_sha
-                            and declared == review["replay"]["log_sha256"]) if observed_log_sha is not None else None
+                            and declared == review["replay"]["log_sha256"])
+                        if not declared_log_supported or observed_log_sha is None:
+                            comparisons["qa_source_sha256_matches"] = None
                 except (SourceError, UnicodeError) as exc:
                     reader.error(path, str(exc) if isinstance(exc, SourceError) else "invalid_ascii_digest")
                     missing[name] = "referenced native artifact could not be qualified"

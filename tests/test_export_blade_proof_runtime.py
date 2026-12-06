@@ -121,6 +121,54 @@ class ProofExportTests(unittest.TestCase):
         self.assertEqual(row["review"]["verdict"], "PASS")
         self.assertEqual(row["byte_binding_status"], "mismatched")
         self.assertIs(row["byte_bindings"]["lean_log_sha256_matches"], False)
+        self.assertEqual(row["review"]["replay"]["log_name"], "lean.log")
+        self.assertIs(row["byte_bindings"]["openhands_log_sha256_matches"], True)
+
+    def test_legacy_review_keeps_report_and_dossier_checks_with_new_fields_unknown(self):
+        path = self.evidence / "review.json"
+        original = json.loads(path.read_bytes())
+        fields = ("model", "conversation_id", "issue", "base", "head", "dossier_sha256", "review", "verdict")
+        legacy = {key: original[key] for key in fields}
+        legacy["model_reporter"] = "native response model (legacy)"
+        put(path, legacy)
+        # Unreferenced modern companion files deliberately remain in the folder.
+        result = self.export()
+        self.assertEqual(result["health"], "partial")
+        self.assertEqual(len(result["records"]), 1)
+        row = result["records"][0]
+        self.assertEqual(row["review"]["verdict"], "PASS")
+        self.assertEqual(row["review"]["model_reporter"], legacy["model_reporter"])
+        self.assertEqual(row["review"]["conversation_id"], legacy["conversation_id"])
+        for field in ("replay", "run_id", "ticket_sha256", "binding_sha256", "execution_status"):
+            self.assertIsNone(row["review"][field])
+        available = {"review_identity_matches", "dossier_identity_matches", "dossier_sha256_matches"}
+        for key, value in row["byte_bindings"].items():
+            self.assertIs(value, True if key in available else None)
+        self.assertEqual(row["byte_binding_status"], "partial")
+        self.assertEqual(result["coverage"]["files_read"], 4)
+        self.assertNotIn(PRIVATE, json.dumps(result))
+        self.assertNotIn("invalid_replay_receipt", [error["code"] for error in result["errors"]])
+        (self.evidence / "dossier.json").unlink()
+        missing = self.export()["records"][0]
+        self.assertEqual(missing["review"]["verdict"], "PASS")
+        self.assertIsNone(missing["byte_bindings"]["dossier_sha256_matches"])
+        self.assertIn("dossier.json", missing["missing_reasons"])
+
+    def test_missing_or_unsupported_declared_log_never_uses_an_unnamed_substitute(self):
+        path = self.evidence / "review.json"
+        original = json.loads(path.read_bytes())
+        for declared in (None, "unobserved.log"):
+            with self.subTest(declared=declared):
+                review = json.loads(json.dumps(original))
+                review["replay"]["log_name"] = declared
+                put(path, review)
+                result = self.export()
+                row = result["records"][0]
+                self.assertEqual(result["health"], "partial")
+                self.assertEqual(row["review"]["verdict"], "PASS")
+                for key in ("lean_log_sha256_matches", "openhands_log_sha256_matches", "qa_source_sha256_matches"):
+                    self.assertIsNone(row["byte_bindings"][key])
+                self.assertIn("replay_log_target", row["missing_reasons"])
 
     def test_task_identity_and_review_reference_escape_are_rejected(self):
         self.update(self.queue / "result.json", issue="WOR-999")

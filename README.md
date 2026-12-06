@@ -34,3 +34,13 @@ bash scripts/install_services.sh install
 bash scripts/install_services.sh rollback
 bash scripts/install_services.sh restore
 ```
+
+## Periodic canonical board observations
+
+The board collector reads GitHub Project V2 state and keeps Super Board as the sole task-state owner. It never treats a closed issue or a Done card as execution, proof, or trajectory evidence.
+
+The optional `scripts/refresh_project.py` wrapper uses a private `srif.project-refresh-scope.v1` JSON file with `owner`, `owner_id`, `repository`, `repository_id`, `project_number`, `dispatcher`, `expected_project_id`, and the absolute `gh` executable path. The owner, repository and project identities must match the collector scope. Store the file outside Git, owned by the service user, mode 0600; use an output directory mode 0700. Existing GitHub CLI authentication is reused without copying credentials into configuration.
+
+Run `python3 scripts/refresh_project.py --scope-file /private/board-refresh-scope.json --output-root /private/board-captures --min-interval 300` as `ExecStartPre` in the collector service, allowing at least 90 seconds for startup. Keep the snapshot timer at 60 seconds. Point the private profile fields `board_capture_path` and `board_capture_result_path` to `current/capture.json` and `current/result.json` under that output root, and set `board_expected_project_id` to the actual immutable Project ID.
+
+Every attempted capture is immutable. The current pointer advances on source failures as well as successes, so the collector shows source unavailability and retained last-good tasks. Intervening snapshot publications preserve original source timestamps. Captures are never deleted automatically. The dashboard displays issue titles and source links alongside immutable item IDs.

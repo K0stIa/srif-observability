@@ -217,7 +217,7 @@ def _render_github_history(snapshot_dict: dict[str, Any]) -> str:
   <p class="muted">
     Source Health: <span class="pill {src_health}">{src_health}</span> |
     Reason: <code>{src_reason}</code> |
-    Canonical Project/Item/Status and native Blade heartbeat/execution remain <code>null</code>;
+    These historical receipts supply no native heartbeat or execution time. Current canonical state appears in the board table;
     docs path: <code>docs/super-board/runs/issue-147-qa-v9</code>.
   </p>
   <table>
@@ -269,12 +269,17 @@ def render_dashboard_html(
 
     task_rows = []
     for t in tasks:
+        observation = t.get("source_observation") or {}
+        title = observation.get("content_title") or t.get("task_id")
+        label = f"#{t['card_number']} {title}" if t.get("card_number") is not None else title
+        url = _safe_url(observation.get("content_url"))
+        task_label = f'<a href="{url}">{_esc(label)}</a>' if url else _esc(label)
         tested = _esc((t.get("tested_sha") or "")[:12] or "null")
         curr = _esc((t.get("current_sha") or "")[:12] or "null")
         app = _esc(t.get("applicability"))
         task_rows.append(
             "<tr>"
-            f"<td><strong>{_esc(t.get('task_id'))}</strong></td>"
+            f"<td><strong>{task_label}</strong><br><small><code>{_esc(t.get('task_id'))}</code></small></td>"
             f"<td><code>{_esc(t.get('canonical_state') if t.get('canonical_state') is not None else 'unknown')}</code></td>"
             f"<td><span class=\"pill {_esc(t.get('execution'))}\">{_esc(t.get('execution'))}</span></td>"
             f"<td><span class=\"pill {app}\">{app}</span></td>"

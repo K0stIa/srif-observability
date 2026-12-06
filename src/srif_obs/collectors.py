@@ -697,8 +697,13 @@ def collect_snapshot(
     board_err: str | None = None
     board_trunc = False
     if cfg.board_capture_path is not None and cfg.board_capture_result_path is not None and cfg.board_expected_project_id:
-        cap_raw, cap_trunc, cap_err = _read_bytes_bounded(cfg.board_capture_path, cfg.board_capture_path.parent, max_bytes=16 * 1024 * 1024)
-        res_obj, _, res_trunc, res_err = _read_json_object_bounded(cfg.board_capture_result_path, cfg.board_capture_result_path.parent)
+        cap_path, res_path = cfg.board_capture_path, cfg.board_capture_result_path
+        if cap_path.parent == res_path.parent:
+            # Pin one immutable attempt before reading the capture/receipt pair.
+            attempt_root = cap_path.parent.resolve()
+            cap_path, res_path = attempt_root / cap_path.name, attempt_root / res_path.name
+        cap_raw, cap_trunc, cap_err = _read_bytes_bounded(cap_path, cap_path.parent, max_bytes=16 * 1024 * 1024)
+        res_obj, _, res_trunc, res_err = _read_json_object_bounded(res_path, res_path.parent)
         board_trunc = cap_trunc or res_trunc
         if cap_raw is not None and res_obj is not None and not board_trunc:
             try:
@@ -718,7 +723,7 @@ def collect_snapshot(
         else:
             board_err = cap_err or res_err or "unreadable board capture"
     else:
-        board_err = "unavailable: no read-only canonical board capture configured (gh auth invalid; blade unreachable)"
+        board_err = "unavailable: no pinned read-only canonical board capture configured"
 
     board_source = (board_data or {}).get("source") if isinstance(board_data, dict) else None
     board_valid = (
@@ -822,7 +827,7 @@ def collect_snapshot(
                 record_count=len(prior_tasks),
             )
         )
-        coverage.append(SourceCoverage(family="canonical_board", observed=0, handled=len(prior_tasks), skipped=0, inaccessible=1, note=board_err))
+        coverage.append(SourceCoverage(family="canonical_board", observed=0, handled=0, retained=len(prior_tasks), skipped=0, inaccessible=1, note=board_err))
 
     # 3. Formal QA Admission & Results (reads manifest.json + evidence.tar -> qa-result.json)
     live_data, _, live_trunc, live_err = _read_json_object_bounded(

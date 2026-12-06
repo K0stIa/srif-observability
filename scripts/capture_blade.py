@@ -24,6 +24,9 @@ import uuid
 SCOPE_SCHEMA = "srif.blade-capture-scope.v1"
 CAPTURE_SCHEMA = "srif.blade-native-capture.v1"
 RESULT_SCHEMA = "srif.blade-native-result.v1"
+PROOF_SCOPE_SCHEMA = "srif.blade-proof-runtime-scope.v1"
+PROOF_CAPTURE_SCHEMA = "srif.blade-proof-runtime-capture.v1"
+PROOF_RESULT_SCHEMA = "srif.blade-proof-runtime-result.v1"
 MAX_BYTES = 4 * 1024 * 1024
 MAX_STDERR = 4096
 TIMEOUT = 45
@@ -34,6 +37,10 @@ COVERAGE = ("entries_observed", "reservations_observed", "reservations_qualified
             "admission_directories_observed", "admissions_processed", "sessions_emitted",
             "failed_admissions", "rejected_reservations", "unreadable_entries",
             "files_read", "bytes_read", "incomplete_sessions")
+PROOF_LIMITS = {"max_entries": 4096, "max_records": 128,
+                "max_file_bytes": 2 * 1024 * 1024, "max_total_bytes": 64 * 1024 * 1024}
+PROOF_COVERAGE = ("entries_observed", "queue_directories_observed", "records_processed",
+                  "records_emitted", "failed_records", "incomplete_records", "files_read", "bytes_read")
 
 
 class BridgeError(ValueError):
@@ -147,19 +154,27 @@ def hostname(value):
 
 def load_scope(path):
     scope = object_json(read_path(path, 16384))
+    need(scope.get("schema") in (SCOPE_SCHEMA, PROOF_SCOPE_SCHEMA), "invalid_scope_schema")
+    proof = scope["schema"] == PROOF_SCOPE_SCHEMA
     keys = {"schema", "expected_host", "ssh_host", "ssh_user", "known_hosts", "state_root",
-            "repository", "project_number", "target_branch", "exporter_path", "exporter_sha256"}
-    need(set(scope) == keys and scope["schema"] == SCOPE_SCHEMA, "invalid_scope_schema")
+            "repository", "exporter_path", "exporter_sha256"}
+    keys.update(("repository_path", "task_prefix") if proof else ("project_number", "target_branch"))
+    need(set(scope) == keys, "invalid_scope_schema")
     need(hostname(scope["expected_host"]) and hostname(scope["ssh_host"]), "invalid_ssh_host")
     need(isinstance(scope["ssh_user"], str)
          and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", scope["ssh_user"]), "invalid_ssh_user")
     need(isinstance(scope["repository"], str)
          and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}",
                           scope["repository"]), "invalid_repository")
-    need(type(scope["project_number"]) is int and scope["project_number"] == 2, "invalid_project")
-    branch = scope["target_branch"]
-    need(isinstance(branch, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch)
-         and ".." not in branch and "//" not in branch and not branch.endswith("/"), "invalid_branch")
+    if proof:
+        absolute(scope["repository_path"])
+        need(isinstance(scope["task_prefix"], str)
+             and re.fullmatch(r"[A-Z][A-Z0-9]{0,15}", scope["task_prefix"]), "invalid_task_prefix")
+    else:
+        need(type(scope["project_number"]) is int and scope["project_number"] == 2, "invalid_project")
+        branch = scope["target_branch"]
+        need(isinstance(branch, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch)
+             and ".." not in branch and "//" not in branch and not branch.endswith("/"), "invalid_branch")
     for key in ("known_hosts", "state_root", "exporter_path"):
         absolute(scope[key])
     need(isinstance(scope["exporter_sha256"], str)
@@ -172,10 +187,11 @@ def load_scope(path):
 
 
 def ssh_command(scope):
-    remote = ["python3", "-", "--state-root", scope["state_root"],
-              "--repository", scope["repository"], "--project", str(scope["project_number"]),
-              "--target-branch", scope["target_branch"]]
-    for key, value in LIMITS.items():
+    proof = scope["schema"] == PROOF_SCOPE_SCHEMA
+    remote = ["python3", "-", "--state-root", scope["state_root"], "--repository", scope["repository"]]
+    remote.extend(["--repository-path", scope["repository_path"], "--task-prefix", scope["task_prefix"]]
+                  if proof else ["--project", str(scope["project_number"]), "--target-branch", scope["target_branch"]])
+    for key, value in (PROOF_LIMITS if proof else LIMITS).items():
         remote.extend(["--" + key.replace("_", "-"), str(value)])
     return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "UserKnownHostsFile=" + scope["known_hosts"],
@@ -247,35 +263,48 @@ def run_bounded(command, stdin, seconds=TIMEOUT):
 def validate_capture(raw, scope, code):
     need(isinstance(raw, bytes) and 0 < len(raw) <= MAX_BYTES, "capture_size_limit")
     capture = object_json(raw)
-    expected = {"repository": scope["repository"], "project_number": scope["project_number"],
-                "target_branch": scope["target_branch"], "dispatcher": "Super Board"}
-    need(capture.get("schema") == CAPTURE_SCHEMA and capture.get("host") == scope["expected_host"]
+    proof = scope["schema"] == PROOF_SCOPE_SCHEMA
+    limits = PROOF_LIMITS if proof else LIMITS
+    expected = ({"repository": scope["repository"], "task_domain": "linear-proof",
+                 "producer": "srif-proof-factory", "task_prefix": scope["task_prefix"]} if proof else
+                {"repository": scope["repository"], "project_number": scope["project_number"],
+                 "target_branch": scope["target_branch"], "dispatcher": "Super Board"})
+    need(capture.get("schema") == (PROOF_CAPTURE_SCHEMA if proof else CAPTURE_SCHEMA)
+         and capture.get("host") == scope["expected_host"]
          and capture.get("scope") == expected, "capture_host_or_scope_mismatch")
     need(capture.get("metadata_only") is True and capture.get("raw_content_exported") is False
          and capture.get("fixture") is not True, "capture_privacy_or_fixture_mismatch")
-    need(capture.get("limits") == LIMITS
-         and all(type(capture["limits"][key]) is int for key in LIMITS), "capture_limits_mismatch")
+    need(capture.get("limits") == limits
+         and all(type(capture["limits"][key]) is int for key in limits), "capture_limits_mismatch")
     health = capture.get("health")
     need(health in ("ok", "partial", "unavailable")
          and code == (2 if health == "unavailable" else 0), "capture_health_or_exit_mismatch")
     need(type(capture.get("enumeration_complete")) is bool and type(capture.get("truncated")) is bool,
          "invalid_capture_coverage")
     need(stamp(capture["capture_started_at"]) <= stamp(capture["capture_finished_at"]), "invalid_capture_interval")
-    sessions, reservations, coverage = capture["sessions"], capture["reservations"], capture["coverage"]
-    need(isinstance(sessions, list) and isinstance(reservations, list)
-         and len(sessions) + len(reservations) <= LIMITS["max_records"], "capture_record_limit")
-    need(isinstance(coverage, dict) and all(type(coverage.get(k)) is int and coverage[k] >= 0 for k in COVERAGE)
-         and coverage["sessions_emitted"] == len(sessions)
-         and coverage["reservations_qualified"] == len(reservations)
-         and coverage["entries_observed"] <= LIMITS["max_entries"] + 1
-         and coverage["bytes_read"] <= LIMITS["max_total_bytes"], "invalid_capture_coverage")
+    coverage = capture["coverage"]
+    need(isinstance(coverage, dict)
+         and all(type(coverage.get(k)) is int and coverage[k] >= 0 for k in (PROOF_COVERAGE if proof else COVERAGE))
+         and coverage["entries_observed"] <= limits["max_entries"] + 1
+         and coverage["bytes_read"] <= limits["max_total_bytes"], "invalid_capture_coverage")
+    if proof:
+        records = capture["records"]
+        need(isinstance(records, list) and len(records) <= limits["max_records"], "capture_record_limit")
+        need(coverage["records_emitted"] == len(records), "invalid_capture_coverage")
+        failure_counts = ("failed_records", "incomplete_records")
+    else:
+        sessions, reservations = capture["sessions"], capture["reservations"]
+        need(isinstance(sessions, list) and isinstance(reservations, list)
+             and len(sessions) + len(reservations) <= limits["max_records"], "capture_record_limit")
+        need(coverage["sessions_emitted"] == len(sessions)
+             and coverage["reservations_qualified"] == len(reservations), "invalid_capture_coverage")
+        failure_counts = ("failed_admissions", "rejected_reservations", "unreadable_entries", "incomplete_sessions")
     need(isinstance(capture["errors"], list) and len(capture["errors"]) <= 256
          and type(capture["errors_omitted"]) is int and capture["errors_omitted"] >= 0, "invalid_capture_errors")
     if health == "ok":
         need(capture["enumeration_complete"] is True and capture["truncated"] is False
              and not capture["errors"] and not capture["errors_omitted"]
-             and all(coverage[k] == 0 for k in ("failed_admissions", "rejected_reservations",
-                                               "unreadable_entries", "incomplete_sessions")), "false_complete_capture")
+             and all(coverage[k] == 0 for k in failure_counts), "false_complete_capture")
     return capture, {"ok": "complete", "partial": "partial", "unavailable": "unavailable"}[health]
 
 
@@ -322,6 +351,7 @@ def publish(root_fd, attempt_name):
 def refresh(scope_file, output_root, min_interval=300, runner=None):
     scope, exporter, known_hosts_hash = load_scope(scope_file)
     scope_hash = digest(encoded(scope))
+    result_schema = PROOF_RESULT_SCHEMA if scope["schema"] == PROOF_SCOPE_SCHEMA else RESULT_SCHEMA
     need(type(min_interval) is int and 0 <= min_interval <= 86400, "invalid_refresh_interval")
     root = absolute(output_root)
     parent_fd = open_dir(root.parent)
@@ -346,7 +376,9 @@ def refresh(scope_file, output_root, min_interval=300, runner=None):
             except BlockingIOError:
                 return {"outcome": "skipped_lock_busy", "publication_performed": False}
             prior = prior_result(root_fd)
-            if prior and prior.get("schema") == RESULT_SCHEMA and prior.get("scope_sha256") == scope_hash:
+            if prior:
+                need(prior.get("schema") == result_schema, "output_root_variant_conflict")
+            if prior and prior.get("scope_sha256") == scope_hash:
                 try:
                     elapsed = (now() - stamp(prior["finished_at"])).total_seconds()
                     if 0 <= elapsed < min_interval:
@@ -367,7 +399,7 @@ def refresh(scope_file, output_root, min_interval=300, runner=None):
                     raw, outcome = None, "unavailable"
                 if raw is not None:
                     write_new(attempt_fd, "capture.json", raw)
-                receipt = {"schema": RESULT_SCHEMA, "outcome": outcome,
+                receipt = {"schema": result_schema, "outcome": outcome,
                            "replacement_allowed": outcome == "complete",
                            "merge_allowed": outcome in ("complete", "partial"),
                            "artifact": "capture.json" if raw is not None else None,

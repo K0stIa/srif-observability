@@ -44,3 +44,8 @@ The optional `scripts/refresh_project.py` wrapper uses a private `srif.project-r
 Run `python3 scripts/refresh_project.py --scope-file /private/board-refresh-scope.json --output-root /private/board-captures --min-interval 300` as `ExecStartPre` in the collector service, allowing at least 90 seconds for startup. Keep the snapshot timer at 60 seconds. Point the private profile fields `board_capture_path` and `board_capture_result_path` to `current/capture.json` and `current/result.json` under that output root, and set `board_expected_project_id` to the actual immutable Project ID.
 
 Every attempted capture is immutable. The current pointer advances on source failures as well as successes, so the collector shows source unavailability and retained last-good tasks. Intervening snapshot publications preserve original source timestamps. Captures are never deleted automatically. The dashboard displays issue titles and source links alongside immutable item IDs.
+
+
+### Native Blade and proof-factory observations
+
+Use the [native admission capture](docs/blade-capture.md) for qualified session metadata and the [proof-factory observer](docs/proof-runtime.md) for independent queue, review, byte-binding and completion receipts. Both reuse an existing authorized SSH channel. Native clocks stay unknown when absent; runtime receipt statuses do not become scientific verdicts or canonical task-state writes.

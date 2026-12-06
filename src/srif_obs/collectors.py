@@ -29,6 +29,7 @@ from .contracts import (
     LearningProposal,
     ProjectProfile,
     Provenance,
+    RuntimeRecord,
     SCHEMA_VERSION,
     SessionObservation,
     Snapshot,
@@ -45,6 +46,7 @@ from .contracts import (
 )
 from .publisher import ImmutableEvidenceStore
 from .blade_observation import BladeScope, collect_blade_sessions
+from .proof_runtime import ProofScope, collect_proof_runtime, hydrate_runtime
 
 ALLOWED_LINK_SCHEMES = {"https", "http"}
 DEFAULT_MAX_JSON_BYTES = 1_048_576
@@ -356,6 +358,10 @@ class CollectorConfig:
     blade_result_path: Path | None = None
     blade_expected_host: str | None = None
     max_evidence_bytes: int = DEFAULT_MAX_EVIDENCE_BYTES
+    proof_capture_path: Path | None = None
+    proof_result_path: Path | None = None
+    proof_expected_host: str | None = None
+    proof_task_prefix: str = "WOR"
 
 
 def _validate_links(links: dict[str, str]) -> dict[str, str]:
@@ -631,6 +637,7 @@ def collect_snapshot(
     sources: list[SourceStatus] = []
     coverage: list[SourceCoverage] = []
     historical_receipts: list[HistoricalReceipt] = []
+    runtime_records: list[RuntimeRecord] = []
     tasks: list[TaskObservation] = []
     evidence: list[EvidenceRecord] = []
     assessments: list[VerificationAssessment] = []
@@ -2156,6 +2163,20 @@ def collect_snapshot(
                     )
                 )
 
+    # Proof-factory runtime reports remain outside scientific evidence and task state.
+    prior_proof = _prior_by_id(previous_snapshot, "runtime_records", "blade_proof_factory", "record_id", hydrate_runtime)
+    if cfg.proof_capture_path is not None or cfg.proof_result_path is not None or prior_proof:
+        proof_records, proof_source, proof_coverage = collect_proof_runtime(
+            capture_path=cfg.proof_capture_path,
+            result_path=cfg.proof_result_path,
+            scope=ProofScope(repo_name, cfg.proof_expected_host, cfg.proof_task_prefix),
+            previous=prior_proof,
+            now=now,
+        )
+        runtime_records.extend(proof_records)
+        sources.append(proof_source)
+        coverage.append(proof_coverage)
+
     # 7. Native session-binding sidecars (codex-rollout-adapter) + pinned delivery receipt join
     prior_native_sess = _prior_by_id(previous_snapshot, "sessions", "nasiko_srif", "session_id", _hydrate_session)
     native_merged: dict[str, SessionObservation] = {}
@@ -2438,5 +2459,6 @@ def collect_snapshot(
         coverage=coverage,
         historical_receipts=historical_receipts,
         is_fixture=False,
+        runtime_records=runtime_records,
     )
 

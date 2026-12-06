@@ -65,6 +65,10 @@ def main() -> int:
         blade_capture_path=Path(raw_cfg["blade_capture_path"]) if raw_cfg.get("blade_capture_path") else None,
         blade_result_path=Path(raw_cfg["blade_result_path"]) if raw_cfg.get("blade_result_path") else None,
         blade_expected_host=raw_cfg.get("blade_expected_host"),
+        proof_capture_path=Path(raw_cfg["proof_capture_path"]) if raw_cfg.get("proof_capture_path") else None,
+        proof_result_path=Path(raw_cfg["proof_result_path"]) if raw_cfg.get("proof_result_path") else None,
+        proof_expected_host=raw_cfg.get("proof_expected_host"),
+        proof_task_prefix=raw_cfg.get("proof_task_prefix", "WOR"),
     )
 
     publisher = SnapshotPublisher(args.publish_dir)

@@ -234,6 +234,25 @@ class HistoricalReceipt:
 
 
 @dataclass(frozen=True)
+class RuntimeRecord:
+    """Reported proof-factory runtime metadata, outside scientific assessments."""
+
+    record_id: str
+    namespace: str
+    task_domain: str
+    task_id: str
+    repository: str
+    reported_receipts: dict[str, Any]
+    byte_bindings: dict[str, bool | None]
+    byte_binding_status: str
+    artifacts: list[dict[str, Any]]
+    timestamps: Timestamps
+    missing_reasons: dict[str, str] = field(default_factory=dict)
+    source_observation: dict[str, Any] = field(default_factory=dict)
+    byte_binding_basis: dict[str, str | None] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class Snapshot:
     version: str
     id: str
@@ -252,6 +271,7 @@ class Snapshot:
     coverage: list[SourceCoverage] = field(default_factory=list)
     historical_receipts: list[HistoricalReceipt] = field(default_factory=list)
     is_fixture: bool = False
+    runtime_records: list[RuntimeRecord] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

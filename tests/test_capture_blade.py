@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
 import tempfile
@@ -221,6 +222,85 @@ class CaptureBridgeTests(unittest.TestCase):
                 with self.assertRaisesRegex(bridge.BridgeError, expected) as caught:
                     bridge.run_bounded([sys.executable, "-c", script], b"# synthetic input\n", seconds)
                 self.assertNotIn("SYNTHETIC_PRIVATE", str(caught.exception))
+
+    def proof_config(self):
+        scope = dict(self.scope)
+        scope.update(schema=bridge.PROOF_SCOPE_SCHEMA, state_root="/home/synthetic/state/srif-proof-factory",
+                     repository_path="/home/synthetic/source/srif_vio", task_prefix="WOR")
+        del scope["project_number"]
+        del scope["target_branch"]
+        exporter = self.root / "proof-exporter.py"
+        exporter.write_bytes(b"# SYNTHETIC proof exporter; never executed\n")
+        exporter.chmod(0o644)
+        scope.update(exporter_path=str(exporter), exporter_sha256=bridge.digest(exporter.read_bytes()))
+        capture = copy.deepcopy(self.capture)
+        capture.update(schema=bridge.PROOF_CAPTURE_SCHEMA,
+                       scope={"repository": "Example/vio", "task_domain": "linear-proof",
+                              "producer": "srif-proof-factory", "task_prefix": "WOR"},
+                       limits=dict(bridge.PROOF_LIMITS), coverage=dict.fromkeys(bridge.PROOF_COVERAGE, 0),
+                       records=[])
+        del capture["sessions"]
+        del capture["reservations"]
+        return scope, capture
+
+    def test_explicit_proof_variant_command_and_receipts(self):
+        self.scope, capture = self.proof_config()
+        self.write_scope()
+        commands = []
+        def runner(command, source):
+            commands.append(command)
+            self.assertEqual(bridge.digest(source), self.scope["exporter_sha256"])
+            return bridge.encoded(capture), 0, 0
+        self.refresh(runner)
+        _, receipt = self.current()
+        self.assertEqual(receipt["schema"], bridge.PROOF_RESULT_SCHEMA)
+        self.assertEqual(receipt["outcome"], "complete")
+        remote = shlex.split(commands[0][-1])
+        self.assertIn("--repository-path", remote)
+        self.assertIn("--task-prefix", remote)
+        self.assertNotIn("--project", remote)
+        self.assertNotIn("--target-branch", remote)
+        self.assertNotIn("--max-jsonl-events", remote)
+        for health, code, merge in (("partial", 0, True), ("unavailable", 2, False)):
+            capture.update(health=health, enumeration_complete=False)
+            capture["errors"] = [{"source": "capture", "code": "SYNTHETIC_source_gap"}]
+            self.refresh(self.runner(capture, code))
+            _, receipt = self.current()
+            self.assertEqual(receipt["schema"], bridge.PROOF_RESULT_SCHEMA)
+            self.assertEqual(receipt["outcome"], health)
+            self.assertFalse(receipt["replacement_allowed"])
+            self.assertEqual(receipt["merge_allowed"], merge)
+
+    def test_proof_and_admission_schemas_do_not_substitute_for_each_other(self):
+        scope, proof = self.proof_config()
+        for capture, expected_scope in ((self.capture, scope), (proof, self.scope)):
+            with self.subTest(schema=capture["schema"]):
+                with self.assertRaisesRegex(bridge.BridgeError, "capture_host_or_scope_mismatch"):
+                    bridge.validate_capture(bridge.encoded(capture), expected_scope, 0)
+        proof["scope"]["task_prefix"] = "OTHER"
+        with self.assertRaisesRegex(bridge.BridgeError, "capture_host_or_scope_mismatch"):
+            bridge.validate_capture(bridge.encoded(proof), scope, 0)
+
+    def test_proof_variant_cannot_reuse_admission_current_root(self):
+        self.refresh()
+        original = os.readlink(self.output / "current")
+        self.scope, proof = self.proof_config()
+        self.write_scope()
+        with self.assertRaisesRegex(bridge.BridgeError, "output_root_variant_conflict"):
+            self.refresh(self.runner(proof))
+        self.assertEqual(os.readlink(self.output / "current"), original)
+
+    def test_proof_record_count_limits_and_incomplete_records_prevent_false_complete(self):
+        scope, proof = self.proof_config()
+        changes = (lambda c: c["coverage"].update(records_emitted=1),
+                   lambda c: c["limits"].update(max_records=256),
+                   lambda c: c["coverage"].update(incomplete_records=1))
+        for change in changes:
+            with self.subTest(change=change):
+                capture = copy.deepcopy(proof)
+                change(capture)
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.validate_capture(bridge.encoded(capture), scope, 0)
 
 
 if __name__ == "__main__":

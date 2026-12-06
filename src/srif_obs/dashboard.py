@@ -227,6 +227,80 @@ def _render_github_history(snapshot_dict: dict[str, Any]) -> str:
 """
 
 
+def _render_proof_runtime(snapshot_dict: dict[str, Any]) -> str:
+    records = [row for row in snapshot_dict.get("runtime_records", [])
+               if isinstance(row, dict) and row.get("namespace") == "blade_proof_factory"]
+    source = next((row for row in snapshot_dict.get("sources", [])
+                   if isinstance(row, dict) and row.get("namespace") == "blade_proof_factory"), None)
+    if not records and source is None:
+        return ""
+
+    def fields(values: dict[str, Any], names: tuple[str, ...]) -> str:
+        return "<br>".join(f"{_esc(key)}=<code>{_esc(values.get(key))}</code>" for key in names)
+
+    rows = []
+    for record in records:
+        receipts = record.get("reported_receipts") or {}
+        queue = receipts.get("queue_result") or {}
+        review = receipts.get("review") or {}
+        replay = review.get("replay") or {}
+        completion = receipts.get("completion") or {}
+        github = completion.get("github") or {}
+        obs = record.get("source_observation") or {}
+        times = record.get("timestamps") or {}
+        artifacts = "".join(
+            f"<li><code>{_esc(artifact.get('name'))}</code>: {_esc(artifact.get('bytes'))} bytes; "
+            f"SHA256 <code>{_esc(artifact.get('sha256'))}</code></li>"
+            for artifact in record.get("artifacts", []) if isinstance(artifact, dict)
+        )
+        bindings = "<br>".join(
+            f"{_esc(key)}=<code>{_esc(value)}</code>"
+            for key, value in (record.get("byte_bindings") or {}).items()
+        )
+        binding_basis = _esc((record.get("byte_binding_basis") or {}).get("review_binding_sha256_matches"))
+        review_details = fields(review, ("issue", "base_sha", "head_sha", "run_id", "conversation_id", "model",
+                                         "binding_sha256", "dossier_sha256", "ticket_sha256"))
+        replay_details = fields(replay, ("base_sha", "head_sha", "run_id", "checkout_clean", "checker_sha256",
+                                         "log_name", "log_sha256", "mathlib_sha", "lean_version", "lean_jobs"))
+        completion_details = fields(completion, ("issue", "base_sha", "head_sha", "linear_state_id", "integration_head"))
+        github_details = fields(github, ("pr_url", "merge_sha", "remote_head"))
+        rows.append(
+            "<tr>"
+            f"<td><strong>{_esc(record.get('task_id'))}</strong><br><code>{_esc(record.get('task_domain'))}</code>"
+            f"<br>Host: {_esc(obs.get('host'))}<br>Captured: <code>{_esc(times.get('collection_at'))}</code>"
+            f"<br><small>{_esc((record.get('missing_reasons') or {}).get('retained') or '')}</small>"
+            f"<br><small>Native execution / heartbeat: {_esc(times.get('execution_at'))} / {_esc(times.get('heartbeat_at'))}</small></td>"
+            f"<td>status=<code>{_esc(queue.get('status'))}</code><br>exit_code=<code>{_esc(queue.get('exit_code'))}</code>"
+            f"<br>Queue attempt: <code>{_esc(queue.get('last_attempt_at'))}</code>"
+            f"<details><summary>Queue context</summary>{fields(queue, ('base_sha', 'head_sha', 'last_attempt_epoch', 'ref', 'workspace_relative', 'review_relative_path'))}</details></td>"
+            f"<td>Review execution=<code>{_esc(review.get('execution_status'))}</code>"
+            f"<br>Review verdict=<code>{_esc(review.get('verdict'))}</code>"
+            f"<br>Replay status=<code>{_esc(replay.get('status'))}</code>; exit_code=<code>{_esc(replay.get('exit_code'))}</code>"
+            f"<details><summary>Reported review / replay identities</summary>{review_details}<hr>{replay_details}</details></td>"
+            f"<td>Completion=<code>{_esc(completion.get('status'))}</code>"
+            f"<br>GitHub=<code>{_esc(github.get('status'))}</code>"
+            f"<details><summary>Reported completion context</summary>{completion_details}<hr>{github_details}</details></td>"
+            f"<td>Binding comparison status=<code>{_esc(record.get('byte_binding_status'))}</code>"
+            f"<details><summary>Comparison bases and artifact digests</summary>{bindings}"
+            f"<br>Canonical binding basis: <code>{binding_basis}</code><ul>{artifacts}</ul>"
+            f"Capture SHA256: <code>{_esc(obs.get('capture_sha256'))}</code></details></td>"
+            "</tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="5" class="muted">No proof-factory runtime records observed.</td></tr>')
+    return f"""
+  <h2>Proof Factory Runtime (Linear proof tasks)</h2>
+  <p class="muted">Source health: {_esc((source or {}).get('health'))}. {_esc((source or {}).get('reason'))}
+    Queue, review, replay, completion and GitHub statuses are reported independently. Queue attempt time is not a native execution clock.
+    Identity checks, canonical semantic binding recomputation and artifact-byte digests are shown separately.
+    These runtime records add no scientific verdict or canonical task-state transition.</p>
+  <table>
+    <thead><tr><th>Task / source</th><th>Queue reported</th><th>Review / replay reported</th><th>Completion reported</th><th>Byte comparisons</th></tr></thead>
+    <tbody>{''.join(rows)}</tbody>
+  </table>
+"""
+
+
 def render_dashboard_html(
     snapshot_dict: dict[str, Any],
     status_dict: dict[str, Any] | None = None,
@@ -457,6 +531,7 @@ def render_dashboard_html(
   </table>
   {_render_frozen_drilldown(frozen_projection, c000_receipt)}
   {_render_github_history(snapshot_dict)}
+  {_render_proof_runtime(snapshot_dict)}
 </div>
 </body>
 </html>

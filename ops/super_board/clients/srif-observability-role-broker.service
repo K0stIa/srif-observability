@@ -1,0 +1,12 @@
+[Unit]
+Description=SRIF observability scoped role broker
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+ExecStart=/usr/bin/python3 -I -B %h/.local/share/srif-observability-role-broker/role_broker.py --config %h/.config/super-board/srif-observability/broker.json
+TimeoutStopSec=20
+Restart=no

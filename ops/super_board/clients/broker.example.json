@@ -1,0 +1,20 @@
+{
+  "writes_enabled": false,
+  "branch": "issue-11-define-evidence-manifest-v1",
+  "source": {
+    "base_sha": "<verified remote main commit>",
+    "tree_sha": "<verified remote main tree>"
+  },
+  "runtime": "/home/kos/.local/share/srif-observability-pipeline/release-<runtime_sha256>",
+  "runtime_sha256": "<reviewed installed runtime manifest SHA-256>",
+  "profile": "/home/kos/.config/super-board/srif-observability/profile.json",
+  "profile_sha256": "<reviewed installed profile SHA-256>",
+  "attempts_dir": "/home/kos/.local/state/super-board/srif-observability/issue-11",
+  "provider_sha256": {
+    "board": "fa7cff06d4db9eee98e00b10ac93beebfe1822109ac04a6cbbf9d806c21d0073",
+    "builder": "fa7cff06d4db9eee98e00b10ac93beebfe1822109ac04a6cbbf9d806c21d0073",
+    "reviewer": "fa7cff06d4db9eee98e00b10ac93beebfe1822109ac04a6cbbf9d806c21d0073",
+    "qa": "b42c03e9f4b3b114eafa7e6512b7d83c66f749fa250a68e193dca3ff5af83c94",
+    "openhands": "b42c03e9f4b3b114eafa7e6512b7d83c66f749fa250a68e193dca3ff5af83c94"
+  }
+}

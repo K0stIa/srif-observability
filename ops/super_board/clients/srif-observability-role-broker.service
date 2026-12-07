@@ -1,0 +1,12 @@
+[Unit]
+Description=SRIF observability scoped role broker
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+ExecStart=%h/.config/super-board/srif-observability/launch broker
+TimeoutStopSec=20
+Restart=no

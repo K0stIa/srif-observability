@@ -1,0 +1,24 @@
+{
+  "profile_sha256": "<installed profile SHA-256>",
+  "runtime_sha256": "<installed manifest SHA-256>",
+  "source": {
+    "base_sha": "<live verified main commit>",
+    "tree_sha": "<live verified main tree>"
+  },
+  "clients": {
+    "board": {"gh": "<SHA-256>", "git": "<SHA-256>"},
+    "builder": {"gh": "<SHA-256>", "git": "<SHA-256>"},
+    "reviewer": {"gh": "<SHA-256>", "git": "<SHA-256>"},
+    "qa": {"gh": "<SHA-256>", "git": "<SHA-256>"},
+    "openhands": {"gh": "<SHA-256>", "git": "<SHA-256>"}
+  },
+  "codex": {
+    "codex": "<SHA-256>",
+    "codex-code-mode-host": "<SHA-256>",
+    "codex-exec-server": "<SHA-256>"
+  },
+  "qualification": {
+    "lane_clients": false,
+    "openhands_subscription": false
+  }
+}

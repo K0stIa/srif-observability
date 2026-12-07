@@ -1,0 +1,8 @@
+[Unit]
+Description=Reconcile the SRIF observability Super Board card
+ConditionPathExists=%h/.config/super-board/srif-observability/activation.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/srif-observability-pipeline
+ExecStart=%h/.config/super-board/srif-observability/launch tick

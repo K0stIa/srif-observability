@@ -116,6 +116,13 @@ admission reviewer and must not be reused for a Build worker. A proof-factory
 queue or replay receipt is a runtime/scientific record, not a Codex session.
 GitHub Project items and standalone Linear issues remain separate task domains.
 
+The optional [native invocation observer](native-invocation-link.md) can supply
+the separate source binding for a newly launched selected Project 2 invocation.
+It observes actual kernel process ancestry and the Codex process's open rollout
+FD, then requires an independently pinned receipt and an exact canonical item
+join. It does not change the selected-rollout sidecar's authority or infer a link
+from its caller-supplied task label.
+
 The inspected native lane/wave output provides lane results and QA head
 receipts, but no worker session ID. It cannot by itself prove a worker session
 to dispatcher run binding. That missing source link must be observed from the

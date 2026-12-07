@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -70,8 +71,7 @@ class PinnedPreparationTests(unittest.TestCase):
         self.assertEqual(self.receipt.read_bytes(), before[1])
         self.assertEqual(self.source.read_bytes(), self.original)
 
-    def test_distinct_staged_copy_and_missing_receipt_recover(self):
-        self.output.write_bytes(self.original)
+    def test_prepared_output_and_missing_receipt_recover(self):
         self.prepare()
         result = self.output.read_bytes()
         self.receipt.unlink()
@@ -85,11 +85,13 @@ class PinnedPreparationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.prepare()
         self.assertEqual(self.output.read_bytes(), b"other work")
-        self.output.write_bytes(self.original)
+        self.output.unlink()
+        self.prepare()
+        prepared = self.output.read_bytes()
         self.receipt.write_text("other receipt")
         with self.assertRaises(ValueError):
             self.prepare()
-        self.assertEqual(self.output.read_bytes(), self.original)
+        self.assertEqual(self.output.read_bytes(), prepared)
         self.assertEqual(self.receipt.read_text(), "other receipt")
 
     def test_hardlinked_output_cannot_modify_source(self):
@@ -98,6 +100,171 @@ class PinnedPreparationTests(unittest.TestCase):
             self.prepare()
         self.assertEqual(self.source.read_bytes(), self.original)
         self.assertFalse(self.receipt.exists())
+
+
+class FilesystemRaceTests(unittest.TestCase):
+    """Exercise filesystem races with synthetic pins, without the private runtime fixture."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source_dir, self.staged_dir = self.root / "original", self.root / "staged"
+        self.source_dir.mkdir()
+        self.staged_dir.mkdir()
+        self.source = self.source_dir / "transport.py"
+        self.output = self.staged_dir / "transport.py"
+        self.receipt = self.root / "receipt.json"
+        self.original = (adapter.OLD_ENTRY + adapter.OLD_COMMAND).encode()
+        self.expected = (adapter.NEW_ENTRY + adapter.NEW_COMMAND).encode()
+        self.source.write_bytes(self.original)
+        for name, value in (("SOURCE_SHA256", self.original), ("OUTPUT_SHA256", self.expected)):
+            guard = patch.object(adapter, name, hashlib.sha256(value).hexdigest())
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def prepare(self, output=None):
+        return adapter.prepare(self.source, output or self.output, self.receipt)
+
+    def test_original_copy_is_never_overwritten(self):
+        self.output.write_bytes(self.original)
+        before = self.output.stat()
+        with self.assertRaises(ValueError):
+            self.prepare()
+        self.assertEqual(self.output.read_bytes(), self.original)
+        self.assertEqual(self.output.stat().st_ino, before.st_ino)
+        self.assertFalse(self.receipt.exists())
+
+    def test_preparation_is_idempotent_and_recovers_missing_receipt(self):
+        self.assertTrue(self.prepare()["changed"])
+        result, receipt = self.output.read_bytes(), self.receipt.read_bytes()
+        self.assertEqual(result, self.expected)
+        self.assertFalse(self.prepare()["changed"])
+        self.receipt.unlink()
+        self.assertFalse(self.prepare()["changed"])
+        self.assertEqual(self.receipt.read_bytes(), receipt)
+        self.assertEqual(self.source.read_bytes(), self.original)
+
+    def test_replaced_staging_parent_cannot_redirect_writes_to_source(self):
+        original_open = os.open
+        moved = self.root / "displaced-staging"
+        switched = False
+
+        def open_with_parent_swap(path, flags, *args, **kwargs):
+            nonlocal switched
+            if not switched and flags & os.O_CREAT:
+                switched = True
+                self.staged_dir.rename(moved)
+                self.staged_dir.symlink_to(self.source_dir, target_is_directory=True)
+            return original_open(path, flags, *args, **kwargs)
+
+        before = self.source.stat()
+        with patch.object(os, "open", side_effect=open_with_parent_swap):
+            with self.assertRaises((OSError, ValueError)):
+                self.prepare()
+        self.assertTrue(switched)
+        self.assertEqual(self.source.read_bytes(), self.original)
+        self.assertEqual(self.source.stat().st_ino, before.st_ino)
+        self.assertFalse(self.receipt.exists())
+
+    def test_concurrent_output_is_never_replaced(self):
+        original_open = os.open
+        inserted = False
+
+        def open_with_concurrent_output(path, flags, *args, **kwargs):
+            nonlocal inserted
+            if not inserted and flags & os.O_CREAT:
+                inserted = True
+                self.output.write_bytes(b"concurrent owner's file")
+            return original_open(path, flags, *args, **kwargs)
+
+        with patch.object(os, "open", side_effect=open_with_concurrent_output):
+            with self.assertRaises(ValueError):
+                self.prepare()
+        self.assertTrue(inserted)
+        self.assertEqual(self.output.read_bytes(), b"concurrent owner's file")
+        self.assertEqual(self.source.read_bytes(), self.original)
+        self.assertFalse(self.receipt.exists())
+
+    def test_shared_receipt_cannot_report_success_for_the_losing_output(self):
+        original_fsync = os.fsync
+        both_staged = threading.Barrier(2)
+        first_finished = threading.Event()
+        seen, results = set(), {}
+        guard = threading.Lock()
+        outputs = {"prepare-a": self.output, "prepare-b": self.staged_dir / "second.py"}
+
+        def fsync_with_overlap(fd):
+            original_fsync(fd)
+            name = threading.current_thread().name
+            with guard:
+                first = name in outputs and name not in seen
+                seen.add(name)
+            if first:
+                both_staged.wait(timeout=5)
+                if name == "prepare-b" and not first_finished.wait(timeout=5):
+                    raise TimeoutError("first preparation did not finish")
+
+        def prepare_one(name):
+            try:
+                results[name] = self.prepare(outputs[name])
+            except Exception as error:
+                results[name] = error
+            finally:
+                if name == "prepare-a":
+                    first_finished.set()
+
+        with patch.object(os, "fsync", side_effect=fsync_with_overlap):
+            threads = [threading.Thread(target=prepare_one, name=name, args=(name,)) for name in outputs]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertIsInstance(results["prepare-a"], dict)
+        self.assertIsInstance(results["prepare-b"], ValueError)
+        self.assertEqual(json.loads(self.receipt.read_text())["output"], str(outputs["prepare-a"]))
+        self.assertEqual(self.source.read_bytes(), self.original)
+        self.assertEqual(outputs["prepare-a"].read_bytes(), self.expected)
+        self.assertEqual(outputs["prepare-b"].read_bytes(), self.expected)
+
+    def test_receipt_link_collision_validates_the_winning_binding(self):
+        original_link = os.link
+        both_claiming = threading.Barrier(2)
+        outputs = {"claim-a": self.output, "claim-b": self.staged_dir / "second.py"}
+        results, lost_claims = {}, []
+
+        def link_with_receipt_collision(src, dst, *args, **kwargs):
+            if dst == self.receipt.name:
+                both_claiming.wait(timeout=5)
+            try:
+                return original_link(src, dst, *args, **kwargs)
+            except FileExistsError:
+                lost_claims.append(threading.current_thread().name)
+                raise
+
+        def prepare_one(name):
+            try:
+                results[name] = self.prepare(outputs[name])
+            except Exception as error:
+                results[name] = error
+
+        with patch.object(os, "link", side_effect=link_with_receipt_collision):
+            threads = [threading.Thread(target=prepare_one, name=name, args=(name,)) for name in outputs]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+        successful = [name for name, result in results.items() if isinstance(result, dict)]
+        failed = [name for name, result in results.items() if isinstance(result, ValueError)]
+        self.assertEqual(len(successful), 1)
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(lost_claims, failed)
+        self.assertEqual(json.loads(self.receipt.read_text())["output"], str(outputs[successful[0]]))
+        self.assertEqual(self.source.read_bytes(), self.original)
+        for output in outputs.values():
+            self.assertEqual(output.read_bytes(), self.expected)
 
 
 RECEIVER = r'''

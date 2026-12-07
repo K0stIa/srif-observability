@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Prepare the pinned proof transport in a distinct, inactive runtime copy."""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
-import tempfile
 
 SOURCE_SHA256 = "9141aa31ae8049589e491a67c5422b12c4ac4905489782b56ce49ce9569c3388"
 OUTPUT_SHA256 = "fc2abc5c5fdb4a0925aea3b57c3739e0760f8f322ae044c99f15a3145603e480"
@@ -19,50 +20,107 @@ NEW_COMMAND = '            if transport == "local":\n                command = [
 
 def checked_path(path):
     path = Path(path)
-    if not path.is_absolute() or path.resolve() != path or not path.parent.is_dir():
-        raise ValueError("use absolute paths with existing, non-symlink parents")
+    if not path.is_absolute() or ".." in path.parts or not path.name:
+        raise ValueError("use absolute paths without parent traversal")
     return path
 
 
-def read_regular(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def open_parent(path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    try:
+        for part in path.parent.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def verify_parent(path, parent_fd):
+    current_fd = open_parent(path)
+    try:
+        current, anchored = os.fstat(current_fd), os.fstat(parent_fd)
+        if (current.st_dev, current.st_ino) != (anchored.st_dev, anchored.st_ino):
+            raise ValueError("parent directory changed during preparation")
+    finally:
+        os.close(current_fd)
+
+
+def fingerprint(meta):
+    return meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
+
+
+def read_regular(parent_fd, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                 dir_fd=parent_fd)
     with os.fdopen(fd, "rb") as stream:
         meta = os.fstat(stream.fileno())
         if not stat.S_ISREG(meta.st_mode) or meta.st_size > 65536:
             raise ValueError("expected a bounded regular file")
         body = stream.read(65537)
-        if len(body) != meta.st_size:
+        if len(body) != meta.st_size or fingerprint(meta) != fingerprint(os.fstat(stream.fileno())):
             raise ValueError("file changed while reading")
-    return body
+    return body, meta
 
 
-def write_atomic(path, body, mode):
-    fd, name = tempfile.mkstemp(prefix=".local-replay-", dir=path.parent)
-    temporary = Path(name)
+def read_existing(parent_fd, name):
+    try:
+        return read_regular(parent_fd, name)
+    except FileNotFoundError:
+        return None
+
+
+def install_once(parent_fd, name, body, mode):
+    existing = read_existing(parent_fd, name)
+    if existing is not None:
+        if existing[0] != body:
+            raise ValueError("existing artifact differs from this preparation")
+        return False
+    temporary = ".local-replay-" + secrets.token_hex(16)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o600, dir_fd=parent_fd)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(body)
             stream.flush()
+            os.fchmod(stream.fileno(), mode)
             os.fsync(stream.fileno())
-        temporary.chmod(mode)
-        temporary.replace(path)
-        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(parent_fd)
-        finally:
-            os.close(parent_fd)
+            os.link(temporary, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
+                    follow_symlinks=False)
+            created = True
+        except FileExistsError:
+            created = False
+        if read_regular(parent_fd, name)[0] != body:
+            raise ValueError("concurrent artifact belongs to another preparation")
+        return created
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            os.unlink(temporary, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        os.fsync(parent_fd)
 
 
 def prepare(source, output, receipt):
     source, output, receipt = map(checked_path, (source, output, receipt))
     if len({source, output, receipt}) != 3:
         raise ValueError("source, staged output and receipt must be distinct")
-    for left, right in ((source, output), (source, receipt), (output, receipt)):
-        if left.exists() and right.exists() and left.samefile(right):
-            raise ValueError("source, staged output and receipt cannot share an inode")
-    original = read_regular(source)
+    with ExitStack() as stack:
+        parents = []
+        for path in (source, output, receipt):
+            parent_fd = open_parent(path)
+            stack.callback(os.close, parent_fd)
+            parents.append(parent_fd)
+        return prepare_anchored(source, output, receipt, parents)
+
+
+def prepare_anchored(source, output, receipt, parents):
+    source_fd, output_fd, receipt_fd = parents
+    original, source_meta = read_regular(source_fd, source.name)
     if hashlib.sha256(original).hexdigest() != SOURCE_SHA256:
         raise ValueError("source SHA-256 does not match the deployed proof transport")
     text = original.decode("utf-8")
@@ -79,18 +137,30 @@ def prepare(source, output, receipt):
         "local_receiver": ".local/share/srif-openhands-review/replay-v1/replay_transport.py",
     }
     receipt_bytes = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
-    prior = read_regular(output) if output.exists() else None
-    if prior is not None and prior not in (original, result):
-        raise ValueError("staged output differs from both pinned versions")
-    if receipt.exists() and read_regular(receipt) != receipt_bytes:
+    prior = read_existing(output_fd, output.name)
+    prior_receipt = read_existing(receipt_fd, receipt.name)
+    metadata = [source_meta] + [item[1] for item in (prior, prior_receipt) if item is not None]
+    if len({(item.st_dev, item.st_ino) for item in metadata}) != len(metadata):
+        raise ValueError("source, staged output and receipt cannot share an inode")
+    if prior is not None and prior[0] != result:
+        raise ValueError("output must be absent or already contain the prepared module")
+    if prior_receipt is not None and prior_receipt[0] != receipt_bytes:
         raise ValueError("receipt belongs to a different preparation")
-    changed = prior != result
-    if changed:
-        write_atomic(output, result, stat.S_IMODE(source.stat().st_mode) & 0o755)
-    if not receipt.exists():
-        write_atomic(receipt, receipt_bytes, 0o600)
-    if read_regular(source) != original or read_regular(output) != result:
+
+    for path, parent_fd in zip((source, output, receipt), parents):
+        verify_parent(path, parent_fd)
+    changed = install_once(output_fd, output.name, result, stat.S_IMODE(source_meta.st_mode) & 0o755)
+    for path, parent_fd in zip((source, output, receipt), parents):
+        verify_parent(path, parent_fd)
+    install_once(receipt_fd, receipt.name, receipt_bytes, 0o600)
+    for path, parent_fd in zip((source, output, receipt), parents):
+        verify_parent(path, parent_fd)
+    current_source, current_meta = read_regular(source_fd, source.name)
+    if (current_source != original or fingerprint(current_meta) != fingerprint(source_meta)
+            or read_regular(output_fd, output.name)[0] != result):
         raise ValueError("source or staged output changed during preparation")
+    if read_regular(receipt_fd, receipt.name)[0] != receipt_bytes:
+        raise ValueError("receipt belongs to a different preparation")
     return {"changed": changed, **record}
 
 

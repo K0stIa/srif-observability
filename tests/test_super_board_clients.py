@@ -585,39 +585,90 @@ class RoleClientsTest(unittest.TestCase):
                 self.assertFalse(pending.exists())
         self.assertEqual(len(pushes), 3)
 
-    def test_unapplied_candidate_push_clears_intent_and_ref_conflict_holds(self):
-        service = broker.Broker(self.config, self.root, self.backend)
+    def test_unapplied_candidate_push_succeeds_on_first_identical_retry(self):
         self.prime("qa", "QA")
         old = self.head()
         head = self.commit("synthetic proposed QA head")
-        pack = self.pack()
-        actual_git = broker.git
+        ref = f"refs/heads/{BRANCH}"
         pending = self.root / "uncertain-write.json"
         witness = self.root / "run-synthetic.push.json"
+        sends = self.root / "push-sends.log"
+        actual_git = broker.git
+        command = ("qa", "git", "push", "origin", "HEAD")
+
+        def fail_first_send(cwd, *args, **kwargs):
+            if "push" not in args:
+                return actual_git(cwd, *args, **kwargs)
+            if not sends.exists():
+                sends.write_text("refused\n")
+                raise broker.Held("synthetic provider disconnect before applying")
+            output = actual_git(cwd, *args, **kwargs)
+            with sends.open("a") as stream:
+                lease = next(arg for arg in args if arg.startswith("--force-with-lease="))
+                destination = args[-1]
+                print(lease, destination, file=stream)
+            return output
+
+        self.stop()
+        with patch.object(broker, "git", side_effect=fail_first_send):
+            self.start()
+            out = self.run_client(*command, okay=False)
+            self.assertIn("synthetic provider disconnect before applying", out.stderr)
+            self.assertEqual(git(self.remote, "rev-parse", ref), old)
+            self.assertFalse(witness.exists())
+            intent = json.loads(pending.read_text())
+            self.stop()
+            self.start()
+            self.run_client(*command)
+
+        self.assertEqual(git(self.remote, "rev-parse", ref), head)
+        self.assertEqual(sends.read_text().splitlines(), ["refused", f"--force-with-lease={ref}:{old} {head}:{ref}"])
+        expected = {"operation": "candidate-push", "role": "qa", "branch": BRANCH, "pr": PR,
+                    "attempt": "run-synthetic", "assignment": CLAIM, "base": self.source["base_sha"],
+                    "runtime": self.config["runtime_sha256"], "profile": self.config["profile_sha256"],
+                    "old": old, "head": head}
+        saved = json.loads(witness.read_text())
+        self.assertEqual({key: saved[key] for key in expected}, expected)
+        self.assertEqual(saved, intent)
+        self.assertFalse(pending.exists())
+
+    def test_pending_candidate_push_holds_when_ref_moves_during_validation(self):
+        self.prime()
+        git(self.repo, "push", str(self.remote), BRANCH)
+        ref = f"refs/heads/{BRANCH}"
+        conflict = self.commit("synthetic intermediate builder head")
+        head = self.commit("synthetic proposed builder head")
+        pack = self.pack()
+        pending = self.root / "uncertain-write.json"
+        service = broker.Broker(self.config, self.root, self.backend)
+        actual_git = broker.git
 
         def refuse_push(cwd, *args, **kwargs):
             if "push" in args:
-                self.assertTrue(pending.exists())
                 raise broker.Held("synthetic provider disconnect before applying")
             return actual_git(cwd, *args, **kwargs)
 
-        with patch.object(broker, "git", side_effect=refuse_push):
-            with self.assertRaisesRegex(broker.Held, "synthetic"):
-                service.push("qa", BRANCH, head, pack)
-            self.assertEqual(git(self.remote, "rev-parse", BRANCH), old)
-            with self.assertRaisesRegex(broker.Held, "unapplied"):
-                service.push("qa", BRANCH, head, pack)
-            self.assertFalse(pending.exists())
-            self.assertFalse(witness.exists())
-            with self.assertRaisesRegex(broker.Held, "synthetic"):
-                service.push("qa", BRANCH, head, pack)
-            conflict = self.commit("unrelated synthetic QA head")
-            git(self.repo, "push", str(self.remote), BRANCH)
-            with self.assertRaises(broker.Held):
-                service.push("qa", BRANCH, head, pack)
-            self.assertEqual(git(self.remote, "rev-parse", BRANCH), conflict)
-            self.assertTrue(pending.exists())
-            self.assertFalse(witness.exists())
+        with (patch.object(broker, "git", side_effect=refuse_push),
+              self.assertRaisesRegex(broker.Held, "synthetic provider disconnect")):
+            service.push("builder", BRANCH, head, pack)
+        intent = pending.read_bytes()
+        sends = []
+
+        def move_during_validation(cwd, *args, **kwargs):
+            if "push" in args:
+                sends.append(args)
+            output = actual_git(cwd, *args, **kwargs)
+            if "index-pack" in args:
+                git(self.repo, "push", str(self.remote), f"{conflict}:{ref}")
+            return output
+
+        with patch.object(broker, "git", side_effect=move_during_validation):
+            for _ in range(2):
+                with self.assertRaises(broker.Held):
+                    service.push("builder", BRANCH, head, pack)
+                self.assertEqual(git(self.remote, "rev-parse", ref), conflict)
+                self.assertEqual(pending.read_bytes(), intent)
+        self.assertEqual(sends, [])
 
     @unittest.skipUnless((NATIVE / "bin/super-board-card.sh").is_file(), "pinned native toolkit is absent")
     def test_verified_release_rejects_broker_branch_drift(self):

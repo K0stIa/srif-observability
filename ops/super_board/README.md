@@ -75,10 +75,13 @@ an unexpected entry at those paths holds startup.
 
 The broker persists a candidate push intent before sending Git's update. If
 the result is uncertain, retry the same push from the same protected attempt.
-The broker confirms an applied update from the advertised ref and recovers the
-matching QA witness. An unchanged ref clears an unapplied intent and requests
-a retry. Conflicting refs and other uncertain provider mutations require
-reconciliation before further writes.
+If the advertised ref confirms the update, the broker recovers the matching
+QA witness without sending another push. If the ref is unchanged, the broker
+validates the pack and rechecks the live base, assignment, attempt, and ref.
+It sends at most one push with a lease on the original ref value. The intent
+stays on disk until the broker confirms the update. A conflicting ref or
+changed authority holds the retry for reconciliation. Other uncertain
+provider mutations require reconciliation before further writes.
 
 The lane launcher uses bubblewrap to give Codex a fresh copy of the pinned
 controller revision, a separate home, and a separate cache and halt file.

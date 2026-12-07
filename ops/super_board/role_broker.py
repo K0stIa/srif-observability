@@ -1048,9 +1048,8 @@ class Broker:
                      "pending candidate push differs from the selected attempt")
                 current = candidate_ref(directory, target, ref)
                 need(pr is None or pr["head"]["sha"] in {old, head}, "candidate PR conflicts with the pending push")
-                need(self.reconcile_push(recovering, current),
-                     "previous candidate push was unapplied; retry the push")
-                return result(f"Updated {ref} to {head}\n")
+                if self.reconcile_push(recovering, current):
+                    return result(f"Updated {ref} to {head}\n")
             repo = directory / "quarantine.git"
             git(directory, "init", "--bare", "--template=", str(repo))
             git(repo, "index-pack", "--stdin", "--strict", f"--max-input-size={MAX_PACK}", data=pack)
@@ -1066,17 +1065,21 @@ class Broker:
                 need(not changed, "candidate cannot introduce GitHub automation changes")
             if pr:
                 git(repo, "merge-base", "--is-ancestor", pr["head"]["sha"], head)
-            previous = candidate_ref(repo, target, ref)
+            previous = recovering["old"] if recovering is not None else candidate_ref(repo, target, ref)
             if previous:
                 git(repo, "merge-base", "--is-ancestor", previous, head)
             if pr:
                 need(previous == pr["head"]["sha"], "candidate ref changed since PR read")
-            current_column, _, current_attempt = self.write_scope(role, pr=pr)
+            current_column, _, current_attempt = self.write_scope(role, pr=pr, recovering=recovering)
             need(current_column == column and current_attempt == attempt
                  and (pr is not None or self.current_pr(role) is None), "candidate scope changed before push")
             if previous != head:
-                intent = self.push_intent(role, pr, attempt, previous, head)
-                atomic_json(self.pending, intent)
+                if recovering is None:
+                    intent = self.push_intent(role, pr, attempt, previous, head)
+                    atomic_json(self.pending, intent)
+                else:
+                    need(candidate_ref(repo, target, ref) == previous, "candidate ref changed during push validation")
+                    intent = recovering
                 git(repo, *auth, "push", "--no-verify", f"--force-with-lease={ref}:{previous}",
                     "--", target, f"{head}:{ref}")
                 need(self.reconcile_push(intent, candidate_ref(repo, target, ref)),
@@ -1102,8 +1105,10 @@ class Broker:
                      (intent["pr"], intent["base"], old), "pending push conflicts with the QA witness")
                 if current == head:
                     atomic_json(path, intent)
+        if current != head:
+            return False
         clear_intent(self.pending)
-        return current == head
+        return True
 
     def request(self, role, request, sock, deadline):
         need(isinstance(request, dict) and "op" in request)

@@ -118,6 +118,11 @@ Nasiko continues to identify the same real source session and turn through its
 native metadata event. No additional arbitrary fields are injected into Nasiko's
 wire format.
 
+ECC projects only delivery-verified turns. It copies a canonical link from the
+session snapshot only when source session, turn, event and invocation identities
+match that exact delivered sidecar. A later linked turn in a resumed session
+cannot label an earlier delivered turn's timestamps or usage.
+
 ## Verification scope
 
 Unit tests use explicitly synthetic process and board records, including wrong

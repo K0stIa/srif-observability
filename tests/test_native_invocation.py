@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 import uuid
 
 from srif_obs import native_invocation as n
-from srif_obs.collectors import collect_snapshot, project_native_sessions_to_ecc_db
+from srif_obs.collectors import collect_snapshot, project_native_sessions_to_ecc_db, _native_link_matches_delivery
 import test_worker_observation as worker_tests
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -349,6 +349,51 @@ class ProcessCaptureTests(unittest.TestCase):
 
 
 class ProjectionIntegrationTests(unittest.TestCase):
+    def test_ecc_link_requires_each_native_event_and_invocation_identity(self):
+        helper = worker_tests.WorkerObservationTests()
+        helper.setUp()
+        self.addCleanup(helper.temp.cleanup)
+        sid, event, pin = helper.fixture("identity-tuple", "https://github.com/K0stIa/srif_vio/issues/999")
+        cfg = replace(helper.cfg, native_delivery_receipts={event: pin})
+        sc = json.loads((helper.sessions / (event + ".json")).read_text())
+        observed = next(s for s in collect_snapshot(cfg).sessions if s.session_id == sid)
+        linked = replace(observed, linked=True, task_id="PVTI_fixture", source_observation={
+            **observed.source_observation, "task_link": {
+                "task_id": "PVTI_fixture", "invocation_id": observed.run_id}})
+        self.assertTrue(_native_link_matches_delivery(linked, sc))
+        for key in ("source_session_id", "turn_id", "event_id"):
+            different = replace(linked, source_observation={**linked.source_observation, key: str(uuid.uuid4())})
+            with self.subTest(key=key):
+                self.assertFalse(_native_link_matches_delivery(different, sc))
+        self.assertFalse(_native_link_matches_delivery(replace(linked, run_id=str(uuid.uuid4())), sc))
+        different = replace(linked, source_observation={**linked.source_observation,
+            "task_link": {"task_id": "PVTI_fixture", "invocation_id": str(uuid.uuid4())}})
+        self.assertFalse(_native_link_matches_delivery(different, sc))
+
+    def test_ecc_delivered_turn_cannot_borrow_a_resumed_turns_canonical_link(self):
+        helper = worker_tests.WorkerObservationTests()
+        helper.setUp()
+        self.addCleanup(helper.temp.cleanup)
+        sid, event, pin = helper.fixture("older-delivered", "https://github.com/K0stIa/srif_vio/issues/998")
+        cfg = replace(helper.cfg, native_delivery_receipts={event: pin})
+        delivered = next(s for s in collect_snapshot(cfg).sessions if s.session_id == sid)
+        newer_run, newer_turn, newer_event = (str(uuid.uuid4()) for _ in range(3))
+        newer = replace(delivered, linked=True, task_id="PVTI_newer", run_id=newer_run,
+            source_observation={**delivered.source_observation,
+                "turn_id": newer_turn, "event_id": newer_event,
+                "task_link": {"task_id": "PVTI_newer", "invocation_id": newer_run}})
+        # The snapshot collapsed this resumed session to its newer linked turn,
+        # but that new turn has no verified delivery and no ECC projection yet.
+        self.assertEqual(project_native_sessions_to_ecc_db(cfg, [newer]), 1)
+        with sqlite3.connect(cfg.ecc_db_path) as db:
+            title, domain, started, ended, tokens = db.execute(
+                "SELECT task,task_group,created_at,updated_at,tokens_used FROM sessions WHERE id=?", (sid,)).fetchone()
+        self.assertIn("canonical_vio_task=null", title)
+        self.assertNotIn("PVTI_newer", title)
+        self.assertEqual(domain, "unknown")
+        self.assertEqual((started, ended), (delivered.timestamps.source_at, delivered.timestamps.execution_at))
+        self.assertEqual(tokens, 23)
+
     def test_native_sidecar_and_ecc_link_preserve_canonical_state_and_unknown_tested_sha(self):
         helper = worker_tests.WorkerObservationTests()
         helper.setUp()

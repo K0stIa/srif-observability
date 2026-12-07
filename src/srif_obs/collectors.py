@@ -598,6 +598,21 @@ def _scan_native_sidecars_and_deliveries(
     return results, trunc, obs, skipped, inacc, reasons
 
 
+def _native_link_matches_delivery(session: SessionObservation, sidecar: dict[str, Any]) -> bool:
+    """A session-level snapshot cannot lend a different turn its canonical link."""
+    source, binding = session.source_observation, sidecar["binding"]
+    link = source.get("task_link")
+    return (
+        session.namespace == "nasiko_srif" and session.linked and bool(session.task_id)
+        and session.session_id == source.get("source_session_id") == sidecar["session_id"]
+        and source.get("turn_id") == sidecar["turn_id"]
+        and source.get("event_id") == sidecar["event_id"]
+        and session.run_id == binding["run_id"]
+        and isinstance(link, dict) and link.get("invocation_id") == binding["run_id"]
+        and link.get("task_id") == session.task_id
+    )
+
+
 def project_native_sessions_to_ecc_db(cfg: CollectorConfig, observed_sessions=()) -> int:
     """Durably upsert validated codex-rollout-adapter sessions into derived scoped ECC replica."""
     if not cfg.ecc_db_path.parent.exists():
@@ -624,9 +639,7 @@ def project_native_sessions_to_ecc_db(cfg: CollectorConfig, observed_sessions=()
             sid = str(sc["session_id"])
             binding = sc["binding"]
             ext_task = binding.get("task_id")
-            observed = next((s for s in observed_sessions if s.session_id == sid
-                             and s.namespace == "nasiko_srif" and s.linked and s.task_id
-                             and s.source_observation.get("task_link", {}).get("task_id") == s.task_id), None)
+            observed = next((s for s in observed_sessions if _native_link_matches_delivery(s, sc)), None)
             canonical = observed.task_id if observed else None
             t_domain = "github-project-2" if canonical else ("linear-infrastructure" if ext_task == "WOR-256" else "unknown")
             revision_scope = _native_revision_scope(binding)

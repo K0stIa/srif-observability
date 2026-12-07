@@ -39,7 +39,7 @@ class Binding:
     repo_remote: str
     task_id: str
     run_id: str
-    candidate_sha: str
+    candidate_sha: str  # Compatibility name: initial revision or unchanged audited head, never a test result.
     fixture: bool = False
 
 
@@ -475,8 +475,10 @@ def capture(projection):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("rollout", "repo-root", "repo-remote", "task-id", "run-id", "candidate-sha"):
+    for name in ("rollout", "repo-root", "repo-remote", "task-id", "run-id"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--candidate-sha", required=True,
+                        help="native session initial Git revision, or unchanged pre/post audit head; not a tested SHA")
     parser.add_argument("--enqueue", action="store_true")
     args = parser.parse_args()
     try:

@@ -17,7 +17,8 @@ from ops.super_board import publisher_bundle
 BUILDER = Path(publisher_bundle.__file__).resolve()
 TEMPLATE = os.environ.get("SRIF_CANVAS_PUBLISHER_TEMPLATE")
 VIO = "08ec9899-c732-451c-b5e6-0078f3dd8647"
-PROFILE = "686a88fd-d31c-43c8-b6c0-5270d6d607c8"
+VIO_PROFILE = "686a88fd-d31c-43c8-b6c0-5270d6d607c8"
+PROFILE = "a53be2a1-ec87-403f-a8a5-d435505d6e9f"
 
 
 def build_command(template, output):
@@ -105,10 +106,17 @@ class CapturedTemplateTests(unittest.TestCase):
         self.assertEqual(manifest["member_sha256"],
                          {name: sha256(payload).hexdigest() for name, payload in self.files.items()})
         enrollment = json.loads((self.output / "inactive-enrollment.json").read_bytes())
-        self.assertIs(enrollment["active"], False)
-        self.assertIsNone(enrollment["tarball_path"])
-        self.assertEqual(enrollment["agent_profile_id"], PROFILE)
-        self.assertEqual(enrollment["command"], "python3 publisher.py --config config.json")
+        self.assertEqual(enrollment, {
+            "name": "SRIF Observability Project 5 OpenHands publisher",
+            "description": "Publish QA-bound OpenHands reviews for K0stIa/srif-observability/main, Project 5.",
+            "agent_profile_id": PROFILE,
+            "trigger": {"type": "cron", "schedule": "*/5 * * * *", "timezone": "Europe/Kiev"},
+            "tarball_path": None,
+            "entrypoint": "python3 publisher.py --config config.json",
+            "timeout": 900,
+            "keep_alive": False,
+            "state": "INACTIVE",
+        })
 
     def test_generic_modules_are_original_and_every_generated_module_compiles(self):
         self.assertEqual(self.files.keys(), self.original.keys())
@@ -152,7 +160,7 @@ class CapturedTemplateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Project 5 production publisher configuration"):
                 self.publisher.read_config(original)
         for invalid in ({"AGENT_SERVER_URL": ""}, {"AUTOMATION_EVENT_PAYLOAD": "{}"},
-                        {"AUTOMATION_AGENT_PROFILE_ID": "e267d287-b492-4ce8-ab9a-16adb452ce8b"}):
+                        {"AUTOMATION_AGENT_PROFILE_ID": VIO_PROFILE}):
             with self.subTest(invalid=invalid), patch.dict(os.environ, valid_env | invalid, clear=True):
                 with self.assertRaisesRegex(ValueError, "dedicated local automation"):
                     self.publisher.read_config(self.config)

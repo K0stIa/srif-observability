@@ -2,7 +2,7 @@
 
 The bundle targets `K0stIa/srif-observability`, branch `main`, Project 5, and
 publisher `c0de-b0tik` (358874608). The isolated read-only agent profile is
-`686a88fd-d31c-43c8-b6c0-5270d6d607c8`. The bundle denies the original VIO
+`a53be2a1-ec87-403f-a8a5-d435505d6e9f`. The bundle denies the original VIO
 automation ID and the four IDs already reserved by the publisher. It uses the
 new enrollment's own Canvas KV namespace.
 
@@ -36,17 +36,15 @@ member, and exercise the generated guards with local fixtures.
 
    ```bash
    jq -e --arg path "${uploaded_tarball_path:?Set the path returned by Canvas upload}" \
-     'select(.active == false and .tarball_path == null) | .tarball_path = $path' \
+     'select(.state == "INACTIVE" and .tarball_path == null and ($path | length > 0)) | .tarball_path = $path' \
      "$out/inactive-enrollment.json" > "$out/enrollment-values.json"
    ```
 
-3. Map those values into the current Canvas create-automation API. Confirm
-   that the API supports creating the automation inactive in the same request.
-   Create a new registration with the reviewed polling schedule, the uploaded
-   `tarball_path`, the isolated profile ID, and entry point
-   `python3 publisher.py --config config.json` from the archive root.
-4. Read back the new registration. Record the returned ID, inactive status,
-   uploaded path, entry point, and profile ID. The ID must differ from
+3. Send `enrollment-values.json` to the Canvas create-automation API.
+   The payload sets `state` to `INACTIVE` and defines a five-minute cron
+   trigger in `Europe/Kiev`.
+4. Read back the new registration. Record the returned ID, state, trigger,
+   uploaded path, entry point, timeout, keep-alive setting, and profile ID. The ID must differ from
    `08ec9899-c732-451c-b5e6-0078f3dd8647` and the four reserved IDs. Leave the
    registration inactive.
 
@@ -61,9 +59,8 @@ member, and exercise the generated guards with local fixtures.
   (`read:project`) for Project 5.
 - Confirm at the Canvas boundary that this automation receives only the
   observability read secret in its agent profile and that the publisher write
-  secret is unavailable to the review agent. The VIO publisher requires its
-  own exact singleton read-secret set under the same profile ID. Verify
-  per-automation secret isolation before activation. A repository grant to
+  secret is unavailable to the review agent. Verify the exact singleton
+  read-secret set on each distinct profile before activation. A repository grant to
   the shared GitHub account may broaden the reach of the existing
   `repo`-scoped VIO credential.
 - Verify the target subscription and profile bindings through the authorized

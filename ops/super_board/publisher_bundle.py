@@ -24,7 +24,8 @@ VIO_AUTOMATION = "08ec9899-c732-451c-b5e6-0078f3dd8647"
 REPOSITORY = "K0stIa/srif-observability"
 PUBLISHER_LOGIN = "c0de-b0tik"
 PUBLISHER_ID = 358874608
-REVIEW_PROFILE = "686a88fd-d31c-43c8-b6c0-5270d6d607c8"
+TEMPLATE_REVIEW_PROFILE = "686a88fd-d31c-43c8-b6c0-5270d6d607c8"
+REVIEW_PROFILE = "a53be2a1-ec87-403f-a8a5-d435505d6e9f"
 CONFIG = {
     "repository": REPOSITORY.lower(),
     "base_branch": "main",
@@ -61,12 +62,13 @@ def read_members(archive: bytes) -> dict[str, bytes]:
 def scope_publisher(source: bytes) -> bytes:
     for retained in (
         f'PUBLISHER = ("{PUBLISHER_LOGIN}", {PUBLISHER_ID})\n',
-        f'PROFILE = UUID("{REVIEW_PROFILE}")\n',
         f'TRIGGER_LABEL = "{CONFIG["trigger_label"]}"\n',
     ):
         if source.count(retained.encode()) != 1:
             raise ValueError(f"Unexpected publisher declaration: {retained.strip()}")
 
+    source = replace_once(source, f'PROFILE = UUID("{TEMPLATE_REVIEW_PROFILE}")\n'.encode(),
+                          f'PROFILE = UUID("{REVIEW_PROFILE}")\n'.encode())
     for constant, field in (
         ("REPOSITORY", "repository"),
         ("BASE_BRANCH", "base_branch"),
@@ -159,10 +161,13 @@ def build(template: Path, output_dir: Path) -> None:
     enrollment = {
         "name": "SRIF Observability Project 5 OpenHands publisher",
         "description": "Publish QA-bound OpenHands reviews for K0stIa/srif-observability/main, Project 5.",
-        "active": False,
         "agent_profile_id": REVIEW_PROFILE,
-        "command": "python3 publisher.py --config config.json",
+        "trigger": {"type": "cron", "schedule": "*/5 * * * *", "timezone": "Europe/Kiev"},
         "tarball_path": None,
+        "entrypoint": "python3 publisher.py --config config.json",
+        "timeout": 900,
+        "keep_alive": False,
+        "state": "INACTIVE",
     }
     output_dir.mkdir(parents=True)
     (output_dir / "publisher.tar.gz").write_bytes(bundle)

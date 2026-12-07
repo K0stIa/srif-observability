@@ -1,0 +1,20 @@
+{
+  "profile_sha256": "<installed profile SHA-256>",
+  "runtime_sha256": "<installed manifest SHA-256>",
+  "source": {
+    "base_sha": "<live verified main commit>",
+    "tree_sha": "<live verified main tree>"
+  },
+  "board": {
+    "gh": "/home/kos/.config/super-board/srif-observability/clients/board/gh",
+    "sha256": "<trusted board lane client SHA-256>"
+  },
+  "qa": {
+    "gh": "/home/kos/.config/super-board/srif-observability/clients/qa/gh",
+    "sha256": "<trusted QA lane client SHA-256>"
+  },
+  "openhands": {
+    "gh": "/home/kos/.config/super-board/srif-observability/clients/openhands/gh",
+    "sha256": "<trusted OpenHands service context client SHA-256>"
+  }
+}

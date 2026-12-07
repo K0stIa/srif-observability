@@ -1,0 +1,241 @@
+{
+  "files": {
+    "bin/gh": {
+      "mode": 448,
+      "sha256": "fa7cff06d4db9eee98e00b10ac93beebfe1822109ac04a6cbbf9d806c21d0073"
+    },
+    "bin/super-board-agents-md.py": {
+      "mode": 493,
+      "sha256": "b0515f2c92babe47f71cd8f0b090d7df79ce5a7e5835fde8a9e43f338164a362"
+    },
+    "bin/super-board-approval.py": {
+      "mode": 493,
+      "sha256": "97af4c72b53e1b5cf029f5ccbb88fd6c108e943433d4dff267a09ad4ae514d17"
+    },
+    "bin/super-board-card.sh": {
+      "mode": 509,
+      "sha256": "d85f57160cf826f35a677e7ae90ff00d53c5488a5e66b4acefa91990f82dbce8"
+    },
+    "bin/super-board-codex-lane.sh": {
+      "mode": 509,
+      "sha256": "42fac532c85c4e2fcafc5a27059c7ed7d3e84d253d8c5e67371611984983c232"
+    },
+    "bin/super-board-codex-wave.sh": {
+      "mode": 509,
+      "sha256": "8a6091606a6c18dc57db6f2f6bd3bc06b6d6c3de6723b2c8087b3ad0fc224dfb"
+    },
+    "bin/super-board-deps.sh": {
+      "mode": 493,
+      "sha256": "a57a566e003ead3c4c29e6e25f2e3361dc47098a91a33a810e05ee26ef679f70"
+    },
+    "bin/super-board-dispatch.py": {
+      "mode": 509,
+      "sha256": "98f4cc3710d7333fe029389e8fa6746f44a0143450fcf8fbe5879404faba18f9"
+    },
+    "bin/super-board-env-check.sh": {
+      "mode": 493,
+      "sha256": "a0a22a0590d2a24798ef2e47a1fb60327f678addef33ad2d7cfd8732faccd52f"
+    },
+    "bin/super-board-gh-guard.sh": {
+      "mode": 493,
+      "sha256": "48110e00f499e779f299838936b094029cf78af646fd544258783c2628564ac2"
+    },
+    "bin/super-board-github-read.py": {
+      "mode": 448,
+      "sha256": "856a78a9bbdb7417f7eb4174368bad0fa7f1a78624d296378c77714497f46019"
+    },
+    "bin/super-board-host.sh": {
+      "mode": 493,
+      "sha256": "6e982a28b1b6fe057f3fb1d1dc0817ebe20937af54384a165753c236e37f594f"
+    },
+    "bin/super-board-merge-gate.sh": {
+      "mode": 448,
+      "sha256": "a9d0a309ae5c2afe7addc600c3111fd0ad38bae27345479fbb885b863fc1b0f8"
+    },
+    "bin/super-board-merge-policy.py": {
+      "mode": 493,
+      "sha256": "c44e6dc44c0afc4f71cb28ccacce16601fca6737e394a260ce6f2484e59c6402"
+    },
+    "bin/super-board-pr-body.sh": {
+      "mode": 448,
+      "sha256": "374c8facdc7febe593d813fea084da6066391137de8143a8eaf7440dd98d6dd8"
+    },
+    "bin/super-board-preflight.sh": {
+      "mode": 509,
+      "sha256": "0c87f09acf5d7ae2c4d623eea298ea36d4d59112e29a86c1b7c4cf939d8c9ad5"
+    },
+    "bin/super-board-qa-advance.py": {
+      "mode": 436,
+      "sha256": "625cfc98ae019af2ff626f72150a46109e961a41cc6081032e6949ec04b9d63e"
+    },
+    "bin/super-board-qa-checks.py": {
+      "mode": 384,
+      "sha256": "7d054dcb73fc647714f224e4bab23fc568750c0544199bd35935f2273de81ae6"
+    },
+    "bin/super-board-qa-return.py": {
+      "mode": 436,
+      "sha256": "e0804233c3c5d8ba941b1c66fd1f24fba6f9a4e3b03669e2929a1faeb54307fc"
+    },
+    "bin/super-board-review-apply.py": {
+      "mode": 448,
+      "sha256": "400f74ef3b7798aed85d635901c7baf43b65cba8165164423bebdb0fc92a9b8d"
+    },
+    "bin/super-board-review-handoff.py": {
+      "mode": 384,
+      "sha256": "2f517ce78a11e809c76d97579777334462c6ebc60b27bea5291495ce830988f3"
+    },
+    "bin/super-board-review-resume.py": {
+      "mode": 448,
+      "sha256": "3cfa038a61d3585d20766df69973c38e5142c8d4ff969e784e6ac0350fb7138c"
+    },
+    "bin/super-board-run.sh": {
+      "mode": 493,
+      "sha256": "0f6f1a9c678bcadf8fcaa29cf401ab23d256703a425f5503c6c6fbde6f65a505"
+    },
+    "bin/super-board-settings.py": {
+      "mode": 493,
+      "sha256": "3b81df8a89889d7372e365e3bba0c26013a718aa8a41b3f8f19358f60499587a"
+    },
+    "bin/super-board-setup.py": {
+      "mode": 493,
+      "sha256": "d4819e226c237cd5259c177b3f473d2756f5d985a20864bf1466cf5482697e82"
+    },
+    "bin/super-board-status.py": {
+      "mode": 493,
+      "sha256": "3d3237f384c82b30fa3d9fa0835a798c8be715e8b42976dc2df5aa26987987ea"
+    },
+    "bin/super-board-stop.sh": {
+      "mode": 493,
+      "sha256": "fa8922db14f9de2c4a8898c6e4ee7bc4c5cde8e048c27653228f497eb1adb761"
+    },
+    "bin/super-board-throttle.sh": {
+      "mode": 493,
+      "sha256": "0ba7eee8092a57177ac3a0a494ba304aac47628f1e4771f9299aff4b3022e31c"
+    },
+    "bin/super-board-usage.sh": {
+      "mode": 493,
+      "sha256": "4d77eeeae8717e6fa4dda9ed52a9a2f6b8ec0727476bf5933085d6ac6fe805a9"
+    },
+    "bin/super-board-wave-plan.sh": {
+      "mode": 448,
+      "sha256": "ee1b6f2c7398f47f3f320fb5d5de379f985b2f9444990ef773a96dfb51615878"
+    },
+    "bin/super_board_handoff_decision.py": {
+      "mode": 384,
+      "sha256": "1159626b480311333b45699ebb990b12474db593b53be8120fd657e61c77a269"
+    },
+    "bin/super_board_review_threads.py": {
+      "mode": 436,
+      "sha256": "c12e48f1c7ad21fa8dcd398cd485ed85dc0c71eafaf80e0b3b505bc2a62d2b3d"
+    },
+    "skills/super-board/README.md": {
+      "mode": 420,
+      "sha256": "6d35de72741601936218ffdf081659b89ad75cda61d85298b38b94a5e4811845"
+    },
+    "skills/super-board/SKILL.md": {
+      "mode": 420,
+      "sha256": "029e7cf42a689def0b25b3222905078b0c947007e64858cc7795680cf5e6e592"
+    },
+    "skills/super-board/VERSION": {
+      "mode": 420,
+      "sha256": "905360921e63f419d6a111dd3216bf28402f367ab9aa69444d80e97419600d80"
+    },
+    "skills/super-board/references/agents-md-block.md": {
+      "mode": 420,
+      "sha256": "f356f2a4afcd4a542b34a72ced929166dcb75d2490bf4ea99b46baeeacf18d47"
+    },
+    "skills/super-board/references/block-template.md": {
+      "mode": 420,
+      "sha256": "1e81bf78a62987844dd0e6f5a104a7bb335d4aa4023b01e5fb602cbbddec0842"
+    },
+    "skills/super-board/references/config-schema.json": {
+      "mode": 384,
+      "sha256": "5e1de7321a18e5337d3d71743e95ea700de111eabd7c6e630ce84b48637512a9"
+    },
+    "skills/super-board/references/lint.md": {
+      "mode": 420,
+      "sha256": "9990b07dceb46046461be379c604d6adb64bc1b6f731e38f40bcee7b053f16a1"
+    },
+    "skills/super-board/references/onboard.md": {
+      "mode": 420,
+      "sha256": "ed7c0b848252d88c8463c91df00f20b0f1ed04803f6e1f2648a942b034762ab1"
+    },
+    "skills/super-board/references/pr-author-notes.md": {
+      "mode": 420,
+      "sha256": "c76f61eafb985a4b4d89e462d02cc81be2b44b0565dc6184d63214f2836d9f4e"
+    },
+    "skills/super-board/references/rate-limit-etiquette.md": {
+      "mode": 420,
+      "sha256": "3a778f4ecbe3d34f9bf6edd9935836a1950edcb4801f45bfc6a1e6e5bf8867ec"
+    },
+    "skills/super-board/references/run-workflow.md": {
+      "mode": 420,
+      "sha256": "a2cfe4f4293dba207665013394feb5af06299e021ff82ff457ba881419c97424"
+    },
+    "skills/super-board/references/run.md": {
+      "mode": 436,
+      "sha256": "a0e4d65abb6c7279b1cfb999ffc3256f4aa4301d125441fe27ed4b6f761919a7"
+    },
+    "skills/super-board/references/second-account.md": {
+      "mode": 420,
+      "sha256": "eddc4ef15ecd10c2048ab6ad7152e357696c2b8010dbdbea06395feefc939d4b"
+    },
+    "skills/super-board/references/status.md": {
+      "mode": 420,
+      "sha256": "8e227ab148c920271677f6b1f5eb5ede1ce3bc07d31ffc872e96f0556dbc627e"
+    },
+    "skills/super-board/references/stop.md": {
+      "mode": 420,
+      "sha256": "c169cca17e15b65650cc67d1c012598e284eb53db01b1019364eaac5a1a904e4"
+    },
+    "skills/super-board/references/ticket-format.md": {
+      "mode": 420,
+      "sha256": "756c2d25248f48530ff38023224ff1af98f24156888e099a125d46872bedfb66"
+    },
+    "skills/super-board/references/writing-standard.md": {
+      "mode": 420,
+      "sha256": "2937bc00a9a6521674304eaf1c9c0675d7c4ef5a51b4fef5921952684794588c"
+    },
+    "skills/super-build/README.md": {
+      "mode": 420,
+      "sha256": "2f7e57d4a08a7a3adaed6e36b7c6b7b4dff7bb01af88d165abb2ed9343510003"
+    },
+    "skills/super-build/SKILL.md": {
+      "mode": 436,
+      "sha256": "5a8866ac9aa875fb5eabdfe83ef91979eb1edeac4dfb948a2a4345e4070f032f"
+    },
+    "skills/super-build/references/decision-policy.md": {
+      "mode": 420,
+      "sha256": "d7a5a95a3ac3fde9a4701869000017e8680bd6d92b5977439425919739fcb696"
+    },
+    "skills/super-build/references/worker-preamble.md": {
+      "mode": 420,
+      "sha256": "0b50c1cd975459c59fa79cec7f21809518271a7e4c490c3ac654bca1daea8846"
+    },
+    "skills/super-build/scripts/super-build-dispatch.sh": {
+      "mode": 493,
+      "sha256": "5c40e81dd644cf42c86bcd8c4aff9f0ad57378cd9026b250b0230feff415e0eb"
+    },
+    "skills/super-qa/README.md": {
+      "mode": 420,
+      "sha256": "2f42653894d03a878022bce12ff623e6c08d9ae04e2bb5ab3e2204623eb2ff96"
+    },
+    "skills/super-qa/SKILL.md": {
+      "mode": 420,
+      "sha256": "180c88012c91393030b7ef46c411b5c907c2b57438a566a2ce4213f9630c2d07"
+    },
+    "skills/super-qa/references/iteration-preamble.md": {
+      "mode": 420,
+      "sha256": "1eed88a8a06a677f339120eade3bf96e253a450b20d81f6ee3d32ec2fb6c4dd1"
+    },
+    "skills/super-review/README.md": {
+      "mode": 420,
+      "sha256": "6a1527bedd94626e574245fd7571ca982f9ed5b7e711ed7303112f84e372aa98"
+    },
+    "skills/super-review/SKILL.md": {
+      "mode": 420,
+      "sha256": "19340ee46b67a6f4c42c86a29c0bdd63871f415fc66bdf1507e458c77f0c6d8c"
+    }
+  },
+  "source_manifest_sha256": "fbde7913edf1448ff1ffb2da0fb04e5aa8eb0c45fbee1e87c63a3a97b3c1428c"
+}

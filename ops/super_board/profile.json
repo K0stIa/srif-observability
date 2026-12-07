@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "description": "SRIF observability on minis",
+  "project": {"owner": "K0stIa", "title": "SRIF observability", "number": 5},
+  "target": {"type": "repo"},
+  "repo": {
+    "path": "/home/kos/workspace/srif-observability-pipeline",
+    "remote": "https://github.com/K0stIa/srif-observability"
+  },
+  "base_branch": "main",
+  "timezone": "Europe/Helsinki",
+  "worker_backend": "workflow",
+  "max_workers": 1,
+  "codex": {"model": "gpt-6.2-sol"},
+  "columns": ["Backlog", "Ready", "Building", "QA", "Review", "Blocked", "Done"],
+  "labels": ["qa", "bug", "feature"],
+  "bot_identity": "K0stIa",
+  "qa_handoff_author_id": 358874608,
+  "openhands_review_author_id": 358874608,
+  "openhands_review": "required",
+  "openhands_review_label": "openhands-review",
+  "human_approves_merge": true,
+  "merge_policy": {"default": "human"},
+  "verify_commands": ["PYTHONPATH=src:. python3 -m unittest discover -s tests -v"]
+}

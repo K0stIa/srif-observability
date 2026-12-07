@@ -11,18 +11,20 @@ import tempfile
 import time
 import unittest
 
-from ops.super_board import client_setup, role_broker as broker, role_client as client
+from ops.super_board import client_setup, launch, role_broker as broker, role_client as client
 
 
 NATIVE = Path(os.environ.get("SRIF_SUPER_BOARD_NATIVE",
                           "/home/kos/workspace/catkin_ws_slam/worktrees/srif_vio_project_2/.claude"))
 REPO = broker.REPO
-BRANCH = "issue-11-evidence-manifest"
+BRANCH = "issue-11-define-evidence-manifest-v1"
 PR = 32
 APPROVAL_ID = 63
 HANDOFF_ID = "qa-head-receipt"
 REVIEW_ID = 60
 MERGE_SHA = "e" * 40
+CLAIM = {"node_id": "AE_synthetic", "event": "assigned", "actor": broker.BOARD[0],
+         "assignee": broker.BOARD[0]}
 
 
 def git(path, *args):
@@ -35,8 +37,6 @@ def save(path, value):
 
 
 class SyntheticGitHub:
-    """Offline GitHub responses and a local bare Git remote."""
-
     def __init__(self, root, source, target):
         self.root, self.source, self.target = root, source, target
 
@@ -102,6 +102,15 @@ class SyntheticGitHub:
         elif query == "quota":
             data = {"rateLimit": {"limit": 5000, "remaining": 4990, "used": 10,
                                   "resetAt": "2030-01-01T00:00:00Z"}}
+        elif query == "timeline":
+            user = {"__typename": "User", "databaseId": broker.BOARD[0]}
+            nodes = [{"__typename": "AssignedEvent", "id": state.get("claim_id", CLAIM["node_id"]),
+                      "actor": user, "assignee": user}]
+            data = {"repository": {"nameWithOwner": client.REPOSITORY, "issue": {"number": 11,
+                "timelineItems": {"nodes": nodes, "pageInfo": {"hasPreviousPage": False, "startCursor": None}}}}}
+        elif query == "assignment":
+            self.record(role, "GRAPHQL READ", query, values)
+            data = {"node": {"id": CLAIM["node_id"], "__typename": "AssignedEvent"}}
         else:
             raise ValueError("unhandled synthetic query")
         result = {"data": data}
@@ -110,7 +119,7 @@ class SyntheticGitHub:
     def git_target(self, role, directory):
         return str(self.target), []
 
-    def run(self, role, args, data=None):
+    def run(self, role, args, data=None, *, return_status=False):
         state = self.state()
         if state.get("fail"):
             raise ValueError("synthetic provider private context failure")
@@ -125,6 +134,13 @@ class SyntheticGitHub:
             value = state.get("metadata") or {"headRefName": BRANCH, "headRefOid": self.pr(state)["head"]["sha"]}
         elif args[:2] == ["pr", "diff"]:
             return state["diff"]
+        elif args[:2] == ["pr", "checks"] and return_status:
+            code, output_size, text = state["check_result"]
+            status, output = broker.bounded_run(
+                [sys.executable, "-c", "import sys; print(sys.argv[2] * int(sys.argv[3]), end=''); "
+                 "sys.exit(int(sys.argv[1]))", str(code), text, str(output_size)],
+                self.root, broker.SYSTEM_ENV, return_status=True)
+            return status, output.decode()
         elif args[0] == "api":
             if "--method" in args:
                 method = args[args.index("--method") + 1]
@@ -157,6 +173,11 @@ class SyntheticGitHub:
             return {"number": 11, "node_id": broker.ISSUE_NODE,
                     "body": f"Linear issue UUID: {broker.LINEAR}", "state": "open", "labels": [],
                     "assignees": [{"id": broker.BOARD[0]}]}
+        if path == f"{REPO}/issues/events/123":
+            return {"id": 123, "node_id": "MD_legacy", "event": "assigned",
+                    "issue": {"number": 11, "node_id": broker.ISSUE_NODE,
+                              "repository_url": f"https://api.github.com/{REPO}"},
+                    "actor": {"id": broker.BOARD[0]}, "assignee": {"id": broker.BOARD[0]}}
         if path == f"{REPO}/issues/{PR}":
             return {"number": PR, "labels": [{"name": "openhands-review"}]}
         if path.startswith(REPO + "/pulls?"):
@@ -176,9 +197,16 @@ class SyntheticGitHub:
             return {"merged": True, "sha": MERGE_SHA}
         if path in {f"{REPO}/issues/11/comments", f"{REPO}/issues/{PR}/comments"} and method == "POST":
             comment = {"id": 100 + len(state["comments"]), "body": payload["body"], "user": {"id": actor},
+                       "issue_url": f"https://api.github.com/{path.removesuffix('/comments')}",
                        "created_at": "2026-12-07T17:00:00Z", "updated_at": "2026-12-07T17:00:00Z"}
             state["comments"].append(comment)
             save(self.root / "fixture.json", state)
+            return comment
+        if path.startswith(f"{REPO}/issues/comments/"):
+            comment, = [row for row in state["comments"] if str(row["id"]) == path.split("/")[-1]]
+            if method == "PATCH":
+                comment["body"] = payload["body"]
+                save(self.root / "fixture.json", state)
             return comment
         if path in {f"{REPO}/issues/{PR}/comments?per_page=100", f"{REPO}/issues/11/comments?per_page=100"}:
             comments = state["comments"] if f"issues/{PR}/" in path else state.get("issue_comments", [])
@@ -258,16 +286,20 @@ class RoleClientsTest(unittest.TestCase):
             if process.is_alive():
                 process.terminate()
             process.join(5)
-            for path in self.sockets.glob("*.sock"):
-                path.unlink()
 
         self.stop = stop
+        self.process = process
         self.addCleanup(stop)
         until = time.monotonic() + 4
-        while not (self.sockets / "openhands.sock").is_socket():
+        while True:
             self.assertTrue(process.is_alive())
             self.assertLess(time.monotonic(), until)
-            time.sleep(0.01)
+            with socket.socket(socket.AF_UNIX) as probe:
+                try:
+                    probe.connect(str(self.sockets / "openhands.sock"))
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(0.01)
 
     def commit(self, text):
         (self.repo / "candidate.txt").write_text(text + "\n")
@@ -288,8 +320,10 @@ class RoleClientsTest(unittest.TestCase):
         card = {"number": 11, "lane": lane, "base_sha": self.source["base_sha"], "head_sha": self.head(),
                 "pr_number": PR, "qa_run_id": folder.name, "handoff_id": HANDOFF_ID, "review_id": REVIEW_ID,
                 "review_lane": "standard"}
-        save(folder / "attempt.json", {"id": folder.name, "phase": "launching", "started": True,
-                                      "scope": scope, "source": self.source, "card": card})
+        path = folder / "attempt.json"
+        save(path, {"id": folder.name, "phase": "launching", "started": True, "assignment": CLAIM,
+                    "scope": scope, "source": self.source, "card": card})
+        return path
 
     def head(self):
         return git(self.repo, "rev-parse", "HEAD")
@@ -379,7 +413,7 @@ class RoleClientsTest(unittest.TestCase):
         body = self.root / "pr.txt"
         body.write_text("Closes #11\nSynthetic draft")
         out = self.gh("builder", "pr", "create", "--draft", "--base", "main", "--head", BRANCH,
-                      "--title", "evidence test", "--body-file", str(body))
+                      "--title", "evidence test", "-F", str(body))
         self.assertEqual(out.stdout.strip(), f"{client.REMOTE}/pull/{PR}")
         self.gh("builder", "pr", "view", str(PR), "--json", "headRefName,headRefOid",
                 "-q", '.headRefName + " " + .headRefOid')
@@ -388,6 +422,226 @@ class RoleClientsTest(unittest.TestCase):
         self.gh("builder", "api", "-X", "PATCH", f"repos/{{owner}}/{{repo}}/pulls/{PR}", "--input", "-",
                 data=json.dumps({"body": "Closes #11\nUpdated from stdin"}))
         self.assertIn("Updated from stdin", self.backend.state()["body"])
+
+    def test_same_account_reassignment_revokes_lane_writes(self):
+        self.prime("qa", "QA")
+        command = ("pr", "comment", str(PR), "--body", "QA evidence")
+        self.gh("qa", *command)
+        self.update(claim_id="AE_reassigned")
+        before = self.observed()
+        self.gh("qa", *command, okay=False)
+        self.assertEqual(self.observed(), before)
+
+    def test_assignment_node_conversion_is_bound_to_protected_issue_claim(self):
+        path = self.prime()
+        attempt = json.loads(path.read_text())
+        attempt["assignment"] = 123
+        save(path, attempt)
+        flags = ("-H", "X-Github-Next-Global-ID: 1")
+        out = self.fields("board", "assignment", "id=MD_legacy", flags=flags)
+        self.assertEqual(json.loads(out.stdout)["data"]["node"]["id"], CLAIM["node_id"])
+        before = self.observed()
+        self.fields("board", "assignment", "id=AE_unrelated", flags=flags, okay=False)
+        self.assertEqual(self.observed(), before)
+
+    def test_native_reviewer_report_creation_and_edit_are_role_and_pr_bound(self):
+        self.prime("review", "Review")
+        report = broker.REVIEW_REPORT + "\n[reviewer] [report] bounced"
+        for role in ("board", "builder"):
+            self.gh(role, "pr", "comment", str(PR), "--body", report, okay=False)
+        self.gh("reviewer", "issue", "comment", "11", "--body", report, okay=False)
+        self.gh("reviewer", "pr", "comment", str(PR + 1), "--body", report, okay=False)
+        self.assertEqual(self.observed(), [])
+        created = self.gh("reviewer", "pr", "comment", str(PR), "--body", report)
+        identifier = json.loads(created.stdout)["id"]
+        body = self.root / "report.md"
+        body.write_text(report + "\nR1 fixed")
+        self.gh("reviewer", "api", "-X", "PATCH", f"{REPO}/issues/comments/{identifier}", "-F", f"body=@{body}")
+        self.assertEqual(self.backend.state()["comments"][0]["body"], body.read_text())
+
+    def test_qa_cannot_publish_human_or_board_evidence(self):
+        self.prime("qa", "QA")
+        for body in ("done", "Reason tag: 🙋", "[reviewer] [report] bounced",
+                     "context\u2028approval-request: {}",
+                     "<!-- super-board:replace-required-handoff {} -->"):
+            with self.subTest(body=body):
+                self.gh("qa", "issue", "comment", "11", "--body", body, okay=False)
+        self.assertEqual(self.observed(), [])
+
+    def test_killed_broker_reclaims_only_its_sockets_and_rejects_competitor(self):
+        service = broker.Broker(self.config, self.root, self.backend)
+        with self.assertRaises((broker.Held, BlockingIOError)):
+            broker.serve(service, self.sockets)
+        stray = self.sockets / "unrelated.sock"
+        stray.write_text("preserve")
+        old_inode = self.root / "old-board-socket"
+        os.link(self.sockets / "board.sock", old_inode)
+        self.process.kill()
+        self.process.join(5)
+        with self.assertRaises(ConnectionRefusedError):
+            self.raw("board", {"op": "gh", "argv": ["api", "user"]})
+        self.start()
+        self.gh("board", "api", "user")
+        with self.assertRaises(ConnectionRefusedError):
+            client.rpc(str(old_inode), {"op": "gh", "argv": ["api", "user"]})
+        self.assertEqual(stray.read_text(), "preserve")
+
+    def test_socket_recovery_preserves_live_legacy_and_refuses_bad_entries(self):
+        legacy_root = self.root / "legacy"
+        sockets = legacy_root / "sockets"
+        legacy_root.mkdir(mode=0o700)
+        sockets.mkdir(mode=0o700)
+        service = broker.Broker(self.config, legacy_root, self.backend)
+        blocked = sockets / "qa.sock"
+        with socket.socket(socket.AF_UNIX) as legacy:
+            legacy.bind(str(blocked))
+            legacy.listen()
+            with self.assertRaises((broker.Held, OSError)):
+                broker.serve(service, sockets)
+            self.assertTrue(blocked.is_socket())
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.connect(str(blocked))
+        blocked.unlink()
+        sentinel = self.root / "sentinel"
+        sentinel.write_text("preserve")
+        for symlink in (False, True):
+            if symlink:
+                blocked.symlink_to(sentinel)
+            else:
+                blocked.write_text("preserve")
+            with self.assertRaises((broker.Held, OSError)):
+                broker.serve(service, sockets)
+            self.assertTrue(os.path.lexists(blocked))
+            blocked.unlink()
+        self.assertEqual(sentinel.read_text(), "preserve")
+
+    def test_checks_preserve_provider_verdicts_and_bound_output(self):
+        self.prime("qa", "QA")
+        for status, text in ((1, "test\tfail\t1s\thttps://example.invalid/check\n"),
+                             (8, "test\tpending\t0s\thttps://example.invalid/check\n")):
+            with self.subTest(status=status):
+                self.update(check_result=[status, 1, text])
+                out = subprocess.run([str(self.clients / "qa/gh"), "pr", "checks", str(PR)],
+                                     capture_output=True, text=True, check=False)
+                self.assertEqual((out.returncode, out.stdout), (status, text))
+        self.update(check_result=[0, 1, '[{"bucket":"pending"}]\n'])
+        out = self.gh("qa", "pr", "checks", str(PR), "--json", "bucket", "--jq", ".[0].bucket")
+        self.assertEqual(out.stdout.strip(), "pending")
+        self.update(check_result=[1, 0, ""])
+        self.gh("qa", "pr", "checks", str(PR), okay=False)
+        self.update(check_result=[1, broker.MAX_OUTPUT, "test\tfail\n"])
+        self.gh("qa", "pr", "checks", str(PR), okay=False)
+        self.gh("qa", "pr", "checks", str(PR), "--watch", okay=False)
+
+    def pack(self):
+        return subprocess.check_output(["/usr/bin/git", "pack-objects", "--stdout", "--revs"], cwd=self.repo,
+                                       input=(self.head() + "\n").encode())
+
+    def test_qa_push_recovers_lost_ack_and_witness_gap_without_second_push(self):
+        service = broker.Broker(self.config, self.root, self.backend)
+        self.prime("qa", "QA")
+        witness = self.root / "run-synthetic.push.json"
+        pending = self.root / "uncertain-write.json"
+        actual_git, actual_save = broker.git, broker.atomic_json
+        pushes = []
+        for failure in ("ack", "witness", "clear"):
+            with self.subTest(failure=failure):
+                before = self.head()
+                head = self.commit("synthetic QA push with " + failure + " failure")
+                pack = self.pack()
+
+                def push_then_lose_ack(cwd, *args, **kwargs):
+                    output = actual_git(cwd, *args, **kwargs)
+                    if "push" in args:
+                        pushes.append(args)
+                        self.assertTrue(pending.exists())
+                        if failure == "ack":
+                            raise broker.Held("synthetic lost Git acknowledgement")
+                    return output
+
+                def write_with_gap(path, value):
+                    if path == witness and failure == "witness":
+                        raise OSError("synthetic witness gap")
+                    return actual_save(path, value)
+
+                with (patch.object(broker, "git", side_effect=push_then_lose_ack),
+                      patch.object(broker, "atomic_json", side_effect=write_with_gap),
+                      patch.object(broker, "clear_intent",
+                                   side_effect=OSError("synthetic crash after witness") if failure == "clear" else None,
+                                   wraps=broker.clear_intent),
+                      self.assertRaises((broker.Held, OSError))):
+                    service.push("qa", BRANCH, head, pack)
+                self.assertEqual(git(self.remote, "rev-parse", BRANCH), head)
+                intent = json.loads(pending.read_text())
+                self.assertEqual((intent["attempt"], intent["pr"], intent["branch"], intent["old"], intent["head"]),
+                                 ("run-synthetic", PR, BRANCH, before, head))
+                other = self.raw("qa", {"op": "gh", "argv": ["pr", "comment", str(PR), "--body", "unrelated"]})
+                self.assertEqual(other["exit"], 75)
+                with patch.object(broker, "git", side_effect=push_then_lose_ack):
+                    restarted = broker.Broker(self.config, self.root, self.backend)
+                    self.assertEqual(restarted.push("qa", BRANCH, head, pack)["exit"], 0)
+                    self.assertEqual(restarted.push("qa", BRANCH, head, pack)["exit"], 0)
+                self.assertEqual(json.loads(witness.read_text()), intent)
+                self.assertFalse(pending.exists())
+        self.assertEqual(len(pushes), 3)
+
+    def test_unapplied_candidate_push_clears_intent_and_ref_conflict_holds(self):
+        service = broker.Broker(self.config, self.root, self.backend)
+        self.prime("qa", "QA")
+        old = self.head()
+        head = self.commit("synthetic proposed QA head")
+        pack = self.pack()
+        actual_git = broker.git
+        pending = self.root / "uncertain-write.json"
+        witness = self.root / "run-synthetic.push.json"
+
+        def refuse_push(cwd, *args, **kwargs):
+            if "push" in args:
+                self.assertTrue(pending.exists())
+                raise broker.Held("synthetic provider disconnect before applying")
+            return actual_git(cwd, *args, **kwargs)
+
+        with patch.object(broker, "git", side_effect=refuse_push):
+            with self.assertRaisesRegex(broker.Held, "synthetic"):
+                service.push("qa", BRANCH, head, pack)
+            self.assertEqual(git(self.remote, "rev-parse", BRANCH), old)
+            with self.assertRaisesRegex(broker.Held, "unapplied"):
+                service.push("qa", BRANCH, head, pack)
+            self.assertFalse(pending.exists())
+            self.assertFalse(witness.exists())
+            with self.assertRaisesRegex(broker.Held, "synthetic"):
+                service.push("qa", BRANCH, head, pack)
+            conflict = self.commit("unrelated synthetic QA head")
+            git(self.repo, "push", str(self.remote), BRANCH)
+            with self.assertRaises(broker.Held):
+                service.push("qa", BRANCH, head, pack)
+            self.assertEqual(git(self.remote, "rev-parse", BRANCH), conflict)
+            self.assertTrue(pending.exists())
+            self.assertFalse(witness.exists())
+
+    @unittest.skipUnless((NATIVE / "bin/super-board-card.sh").is_file(), "pinned native toolkit is absent")
+    def test_verified_release_rejects_broker_branch_drift(self):
+        runtime, digest = self.installed_runtime()
+        config = json.loads((runtime / "broker/clients/broker.example.json").read_text())
+        profile = broker.HERE / "profile.json"
+        config.update(runtime=str(runtime), runtime_sha256=digest, profile=str(profile),
+                      profile_sha256=hashlib.sha256(profile.read_bytes()).hexdigest())
+        broker.verify_release(config)
+        config["branch"] = "issue-11-evidence-manifest"
+        with self.assertRaisesRegex(broker.Held, "branch"):
+            broker.verify_release(config)
+        directory = self.root / ".config/super-board/srif-observability"
+        directory.mkdir(parents=True)
+        release = self.root / ".local/share/srif-observability-pipeline" / ("release-" + digest)
+        release.parent.mkdir(parents=True)
+        runtime.rename(release)
+        config["runtime"] = str(release)
+        save(directory / "broker.json", config)
+        save(directory / "binding.json", {key: config[key] for key in ("runtime", "runtime_sha256", "profile_sha256")})
+        with (patch.object(Path, "home", return_value=self.root), patch.object(sys, "argv", ["launch", "broker"]),
+              patch.object(launch.runpy, "run_path") as start, self.assertRaisesRegex(ValueError, "branch")):
+            launch.main()
+        start.assert_not_called()
 
     def test_git_rejects_base_force_other_role_and_non_fast_forward(self):
         self.prime()

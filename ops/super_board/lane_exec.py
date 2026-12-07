@@ -64,7 +64,6 @@ def sandbox_command(command, *, folder, root, config, runtime, clients, codex, a
     for source, target in ((folder / "repo", root), (folder / "home", "/lane/home"),
                            (folder / "state", LANE_STATE), (output, output)):
         argv += ["--bind", str(source), str(target)]
-    # The auth file is a submount of the writable home.
     argv += ["--ro-bind", str(auth), "/lane/home/.codex/auth.json"]
     child_env = {key: env[key] for key in ("GH_HOST", "GH_REPO", "GH_PROMPT_DISABLED", "PYTHONDONTWRITEBYTECODE")}
     child_env.update(HOME="/lane/home", CODEX_HOME="/lane/home/.codex", LANG="C.UTF-8",

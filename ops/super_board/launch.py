@@ -55,6 +55,9 @@ def main():
         broker_binding = json.loads(broker_config.read_text())
         if any(broker_binding[name] != binding[name] for name in ("runtime", "runtime_sha256", "profile_sha256")):
             raise ValueError("role broker config differs from the installed release binding")
+        template = json.loads((runtime / "broker/clients/broker.example.json").read_text())
+        if broker_binding["branch"] != template["branch"]:
+            raise ValueError("role broker branch differs from the installed release")
         sys.argv[1:] = ["--config", str(broker_config)]
         runpy.run_path(str(runtime / "broker/role_broker.py"), run_name="__main__")
     else:

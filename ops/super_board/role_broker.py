@@ -1,6 +1,8 @@
 """Credential boundary for the five native SRIF observability role clients."""
 import argparse
 from datetime import datetime
+import errno
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -55,6 +57,7 @@ LOGIN = re.compile(r"[A-Za-z0-9_-]{1,64}(?:\[bot\])?")
 DONE = re.compile(r"\s*done[.!]?\s*\Z", re.I)
 LABEL = re.compile(r"qa|bug|feature|needs-you|needs-you:done|loop:rebuild-[1-9][0-9]{0,5}|loop:rebase|loop:in-progress|loop:halted")
 REVIEW_REPORT = "<!-- super-review:report -->"
+LANE_REPORT = re.compile(r"^\[(qa|builder|reviewer)\] \[(?:report|blocker)\](?=\s|$)")
 QA_MARKER = "<!-- super-board:review-handoff "
 OH_MARKER = "<!-- super-board:openhands-review "
 QA_BLOCK = re.compile(r"(?m)^<!-- sb:review-handoff -->\n(.*?)\n<!-- /sb:review-handoff -->$", re.S)
@@ -93,9 +96,9 @@ def result(output="", code=0, error=""):
 
 
 def bounded_run(argv, cwd, env, data=None, *, limit=MAX_OUTPUT, timeout=12,
-                disk_limit=None, address_limit=None):
+                disk_limit=None, address_limit=None, return_status=False):
     def limits():
-        size = disk_limit or limit
+        size = disk_limit or limit + 1
         resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         if address_limit is not None:
@@ -106,13 +109,13 @@ def bounded_run(argv, cwd, env, data=None, *, limit=MAX_OUTPUT, timeout=12,
                                    stdin=subprocess.DEVNULL if data is None else None, stdout=output,
                                    stderr=subprocess.DEVNULL, timeout=timeout, preexec_fn=limits,
                                    check=False)
-        need(completed.returncode == 0 and output.tell() <= limit, "broker provider failed")
+        need(output.tell() <= limit and (return_status or completed.returncode == 0), "broker provider failed")
         output.seek(0)
-        return output.read()
+        data = output.read()
+        return (completed.returncode, data) if return_status else data
 
 
 def options(args, value_flags, switches=(), aliases=None):
-    """Split a finite option set and reject repetition or missing arguments."""
     values, positional = {}, []
     pending = iter(args)
     for token in pending:
@@ -187,9 +190,15 @@ def actor_is(value, expected):
     return (value["id"], value["login"].casefold()) == (expected[0], expected[1].casefold())
 
 
-class LiveGitHub:
-    """Stock host GH with fixed contexts and no inherited caller environment."""
+def graph_actor(actor):
+    if actor is None or actor["__typename"] != "User":
+        return None
+    value = actor["databaseId"]
+    need(type(value) is int and value > 0, "assignment participant has no user ID")
+    return value
 
+
+class LiveGitHub:
     def __init__(self, config, root):
         self.config, self.root = config, root
         self.home = Path("/home/kos")
@@ -200,13 +209,17 @@ class LiveGitHub:
                 "GH_NO_UPDATE_NOTIFIER": "1", "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1",
                 "NO_COLOR": "1", "GH_CONFIG_DIR": str(self.home / ".config/gh")}
 
-    def run(self, role, argv, data=None):
+    def run(self, role, argv, data=None, *, return_status=False):
         path = Path(PROVIDERS[role])
         need(digest(path) == self.config["provider_sha256"][role], "GitHub provider pin changed")
         if role in {"qa", "openhands"}:
             need(digest(Path(PROVIDERS["board"])) == self.config["provider_sha256"]["board"],
                  "stock GitHub provider pin changed")
-        return bounded_run([str(path), *argv], self.root, self.env(), data).decode()
+        output = bounded_run([str(path), *argv], self.root, self.env(), data, return_status=return_status)
+        if return_status:
+            status, data = output
+            return status, data.decode()
+        return output.decode()
 
     def git_target(self, role, directory):
         provider = PROVIDERS[role]
@@ -228,6 +241,7 @@ class Broker:
         self.branch = config["branch"]
         self.source = config["source"]
         self.verifier = verifier
+        self.pending = root / "uncertain-write.json"
         need(BRANCH.fullmatch(self.branch) and len(self.branch) <= 100)
         need(set(self.source) == {"base_sha", "tree_sha"}
              and all(SHA.fullmatch(value) for value in self.source.values()))
@@ -245,12 +259,11 @@ class Broker:
         return decode(self.run_gh(role, argv, payload))
 
     def write_provider(self, role, method, target, perform):
-        pending = self.root / "uncertain-write.json"
-        need(not pending.exists(), "previous provider write needs reconciliation")
-        atomic_json(pending, {"role": role, "operation": method, "target": target})
+        need(not os.path.lexists(self.pending), "previous provider write needs reconciliation")
+        atomic_json(self.pending, {"role": role, "operation": method, "target": target})
         value = perform()
         need(not isinstance(value, dict) or not value.get("errors"), "provider write needs reconciliation")
-        pending.unlink()
+        clear_intent(self.pending)
         return value
 
     def graphql(self, role, name, variables, page=(), header=False):
@@ -314,7 +327,7 @@ class Broker:
                  "attempt has different card scope")
             yield attempt
 
-    def attempt(self, role, pr):
+    def attempt(self, role, pr, *, recovering=None):
         openhands = role == "openhands"
         lane = {"builder": "build", "reviewer": "review", "qa": "qa", "openhands": "qa"}[role]
         candidates = [row for row in self.read_attempts({"launching", "releasing", "release-pending", "settled"}
@@ -336,12 +349,17 @@ class Broker:
         if role != "builder":
             need(pr and card["pr_number"] == pr["number"], "PR differs from lane attempt")
             heads = {card["head_sha"]}
+            saved = None
             witness = self.root / (attempt["id"] + ".push.json")
             if role != "reviewer" and witness.exists():
                 saved = decode(protected_file(witness).read_bytes())
                 need(saved["pr"] == pr["number"] and saved["base"] == card["base_sha"])
                 heads = {saved["head"]}
-            need(pr["head"]["sha"] in heads, "PR head differs from lane attempt")
+            if recovering is None:
+                need(pr["head"]["sha"] in heads, "PR head differs from lane attempt")
+            else:
+                need(recovering["old"] in heads or saved == recovering,
+                     "pending push does not start from the protected attempt head")
         return attempt
 
     def current_pr(self, role):
@@ -373,9 +391,10 @@ class Broker:
                 return pr
         raise Held("PR is outside the selected card")
 
-    def write_scope(self, role, *, pr=None, merged=False):
+    def write_scope(self, role, *, pr=None, merged=False, recovering=None):
         need(self.config["writes_enabled"] is True, "live writes are disabled")
-        need(not (self.root / "uncertain-write.json").exists(), "previous provider write needs reconciliation")
+        need(recovering is not None or not os.path.lexists(self.pending),
+             "previous provider write needs reconciliation")
         self.identity(role)
         need(self.repository(role)["permissions"]["push"] is True, "repository write access missing")
         project, column = self.project(role)
@@ -393,11 +412,61 @@ class Broker:
             if pr:
                 need(current and (pr["number"], pr["head"]["sha"]) ==
                      (current["number"], current["head"]["sha"]), "PR changed before write")
-            attempt = self.attempt(role, current)
-            if role != "openhands" and not merged:
-                need([value["id"] for value in issue["assignees"]] == [BOARD[0]],
+            attempt = self.attempt(role, current, recovering=recovering)
+            if role != "openhands":
+                need([value["id"] for value in issue["assignees"]] == [BOARD[0]]
+                     and self.owns_assignment(role, attempt["assignment"]),
                      "board claim missing or changed")
         return column, issue, attempt
+
+    def owns_assignment(self, role, stored):
+        variables = {"owner": OWNER, "repo": NAME, "number": int(ISSUE)}
+        seen = set()
+        while True:
+            repository = self.graphql(role, "timeline", variables, header=True)["data"]["repository"]
+            issue = repository["issue"]
+            need(repository["nameWithOwner"].casefold() == REPOSITORY.casefold()
+                 and issue["number"] == int(ISSUE), "assignment timeline belongs to another issue")
+            timeline = issue["timelineItems"]
+            nodes = timeline["nodes"]
+            previous, cursor = (timeline["pageInfo"][key] for key in ("hasPreviousPage", "startCursor"))
+            need(isinstance(nodes, list) and type(previous) is bool)
+            for event in reversed(nodes):
+                kind = event["__typename"]
+                need(kind in {"AssignedEvent", "UnassignedEvent"})
+                if graph_actor(event["assignee"]) != BOARD[0]:
+                    continue
+                if kind != "AssignedEvent" or graph_actor(event["actor"]) != BOARD[0]:
+                    return False
+                current = event["id"]
+                need(NODE.fullmatch(current))
+                if type(stored) is int:
+                    legacy = self.legacy_assignment(role, stored)
+                    return legacy == current or self.assignment_node(role, legacy)["data"]["node"]["id"] == current
+                return stored == {"node_id": current, "event": "assigned", "actor": BOARD[0], "assignee": BOARD[0]}
+            if not previous:
+                return False
+            need(nodes and NODE.fullmatch(cursor) and cursor not in seen, "assignment timeline page is incomplete")
+            seen.add(cursor)
+            variables["before"] = cursor
+
+    def legacy_assignment(self, role, identifier):
+        need(NUM.fullmatch(str(identifier)))
+        event = self.api(role, f"{REPO}/issues/events/{identifier}")
+        issue = event["issue"]
+        need(event["id"] == identifier and event["event"] == "assigned"
+             and issue["number"] == int(ISSUE) and issue["node_id"] == ISSUE_NODE
+             and issue["repository_url"].casefold() == f"https://api.github.com/{REPO}".casefold()
+             and event["actor"]["id"] == event["assignee"]["id"] == BOARD[0]
+             and NODE.fullmatch(event["node_id"]), "legacy claim belongs to different work")
+        return event["node_id"]
+
+    def assignment_node(self, role, node_id):
+        out = self.graphql(role, "assignment", {"id": node_id}, header=True)
+        node = out["data"]["node"]
+        need(node and node["__typename"] == "AssignedEvent" and NODE.fullmatch(node["id"]),
+             "assignment node type or identity differs")
+        return out
 
     def merged(self, role):
         for row in reversed(list(self.read_attempts({"launching", "releasing", "release-pending", "settled"}))):
@@ -457,7 +526,12 @@ class Broker:
             return self.graphql(role, name, {})
         if name == "assignment":
             need(role == "board" and set(fields) == {"id"} and NODE.fullmatch(fields["id"]))
-            return self.graphql(role, name, fields, header=True)
+            phases = {"preflight", "launching", "releasing", "release-pending"}
+            legacy = {row.get("assignment") for row in self.read_attempts(phases)
+                      if type(row.get("assignment")) is int}
+            need(any(self.legacy_assignment(role, event) == fields["id"] for event in sorted(legacy)),
+                 "assignment node is outside the protected issue claim")
+            return self.assignment_node(role, fields["id"])
         if name in {"resolve", "replies"}:
             pr = self.current_pr(role)
             need(pr is not None)
@@ -578,18 +652,41 @@ class Broker:
         pr = None if kind == "issues" and number == ISSUE else self.pr(role, number)
         return comment, pr
 
-    def allowed_comment(self, role, number, body, pr, attempt):
+    def allowed_comment(self, role, number, body, pr, attempt, *, conversation=False):
         text_field(body)
         need(not DONE.fullmatch(body), "human approval must come from the human context")
         need("super-board:replace-required-handoff" not in body
              and "super-board:openhands-review" not in body, "reserved human or OpenHands marker")
-        if QA_MARKER in body:
-            need(role == "qa" and pr and number == str(pr["number"]) and body.startswith(QA_MARKER),
+        on_pr = conversation and pr and number == str(pr["number"])
+        if REVIEW_REPORT in body:
+            need(role == "reviewer" and on_pr and body.startswith(REVIEW_REPORT + "\n")
+                 and body.count(REVIEW_REPORT) == 1, "Reviewer report requires the selected PR and Reviewer socket")
+        report = LANE_REPORT.match(body.strip().removeprefix(REVIEW_REPORT).lstrip())
+        if report:
+            need(role == report[1], "report requires its lane socket")
+        if QA_MARKER.rstrip() in body:
+            need(role == "qa" and on_pr and body.startswith(QA_MARKER),
                  "QA receipt requires the QA socket")
             self.qa_marker(body.strip(), pr, attempt)
-        requests = re.findall(r"^approval-request:([^\r\n]*)", body, re.M)
+        for lane in ("reviewer", "qa"):
+            marker = f"<!-- super-board:{lane}-return"
+            lines = [line for line in body.splitlines() if marker in line]
+            if lines:
+                need(role == lane and conversation and pr and len(lines) == 1
+                     and lines[0].startswith(marker + " ") and lines[0].endswith(" -->"),
+                     "return receipt requires its lane socket and selected card")
+                receipt = decode(lines[0][len(marker) + 1:-4])
+                round_label = receipt.get("round", "")
+                need(re.fullmatch(r"loop:rebuild-[1-9][0-9]{0,5}", round_label)
+                     and receipt == {"project": 5, "issue": int(ISSUE), "pr": pr["number"],
+                                     "base": self.source["base_sha"], "head": pr["head"]["sha"],
+                                     "round": round_label}, "return receipt has different scope")
+        requests = [line.removeprefix("approval-request:") for line in body.splitlines()
+                    if line.startswith("approval-request:")]
+        if re.search(r"Reason tag:[^\n]*🙋", body):
+            need(role == "reviewer" and conversation and pr, "human block requires the Reviewer socket")
         if requests:
-            need(role == "reviewer" and number == ISSUE and pr and len(requests) == 1,
+            need(role == "reviewer" and conversation and number == ISSUE and pr and len(requests) == 1,
                  "approval request requires the Reviewer socket and issue")
             request = decode(requests[0])
             need(set(request) == {"repo", "pr", "head", "scope"}
@@ -630,15 +727,17 @@ class Broker:
             need(method == "POST" and set(payload) == {"body"} and role != "openhands")
             number = match[1]
             pr = self.current_pr(role) if number == ISSUE else self.pr(role, number)
-            _, _, attempt = self.write_scope(role, pr=pr)
-            self.allowed_comment(role, number, payload["body"], pr, attempt)
+            report_after_merge = (role == "reviewer" and number != ISSUE and pr.get("merged") is True
+                                  and payload["body"].startswith(REVIEW_REPORT + "\n"))
+            _, _, attempt = self.write_scope(role, pr=pr, merged=report_after_merge)
+            self.allowed_comment(role, number, payload["body"], pr, attempt, conversation=True)
         elif match := re.fullmatch(r"issues/comments/([1-9][0-9]{0,11})", path):
             need(method == "PATCH" and set(payload) == {"body"} and role == "reviewer")
             comment, pr = self.scoped_comment(role, "issues", match[1])
-            self.write_scope(role, pr=pr)
             need(pr and comment["user"]["id"] == BOARD[0] and comment["body"].startswith(REVIEW_REPORT + "\n")
                  and payload["body"].startswith(REVIEW_REPORT + "\n"), "comment is not a native Reviewer report")
-            self.allowed_comment(role, str(pr["number"]), payload["body"], pr, None)
+            self.write_scope(role, pr=pr, merged=pr.get("merged") is True)
+            self.allowed_comment(role, str(pr["number"]), payload["body"], pr, None, conversation=True)
         elif match := re.fullmatch(r"pulls/([1-9][0-9]{0,11})", path):
             need(method == "PATCH" and set(payload) == {"body"} and role in {"builder", "qa", "reviewer"})
             pr = self.pr(role, match[1])
@@ -807,6 +906,15 @@ class Broker:
         if group == "repo":
             command = ["repo", "view", REPOSITORY]
         command += [key if value is True else f"{key}={value}" for key, value in values.items()]
+        if verb == "checks":
+            code, output = self.github.run(role, command, return_status=True)
+            if code != 0:
+                expected = {1: "fail", 8: "pending"}.get(code)
+                # Stock gh prints the non-JSON check table before returning a check verdict.
+                need("--json" not in values and expected is not None
+                     and any(line.split("\t")[1:2] == [expected] for line in output.splitlines()),
+                     "broker checks provider failed")
+            return result(output, code)
         return result(self.run_gh(role, command))
 
     def list_cli(self, role, group, pos, values):
@@ -919,11 +1027,30 @@ class Broker:
 
     def push(self, role, branch, head, pack):
         need(role in {"builder", "qa"} and branch == self.branch and SHA.fullmatch(head))
+        recovering = None
+        if os.path.lexists(self.pending):
+            recovering = decode(protected_file(self.pending).read_bytes())
+            need((recovering["operation"], recovering.get("role"), recovering.get("branch"),
+                  recovering.get("head")) == ("candidate-push", role, branch, head),
+                 "previous provider write needs reconciliation")
         pr = self.current_pr(role)
-        column, _, attempt = self.write_scope(role, pr=pr)
+        column, _, attempt = self.write_scope(role, pr=pr, recovering=recovering)
         need(column == ("Building" if role == "builder" else "QA"), "card cannot push in this column")
+        need(role != "qa" or pr is not None, "QA requires an existing candidate PR")
+        ref = "refs/heads/" + branch
         with tempfile.TemporaryDirectory(prefix="push-", dir=self.root) as path:
             directory = Path(path)
+            target, auth = self.github.git_target(role, directory)
+            if recovering is not None:
+                old = recovering["old"]
+                need((old == "" or SHA.fullmatch(old))
+                     and recovering == self.push_intent(role, pr, attempt, old, head),
+                     "pending candidate push differs from the selected attempt")
+                current = candidate_ref(directory, target, ref)
+                need(pr is None or pr["head"]["sha"] in {old, head}, "candidate PR conflicts with the pending push")
+                need(self.reconcile_push(recovering, current),
+                     "previous candidate push was unapplied; retry the push")
+                return result(f"Updated {ref} to {head}\n")
             repo = directory / "quarantine.git"
             git(directory, "init", "--bare", "--template=", str(repo))
             git(repo, "index-pack", "--stdin", "--strict", f"--max-input-size={MAX_PACK}", data=pack)
@@ -939,25 +1066,44 @@ class Broker:
                 need(not changed, "candidate cannot introduce GitHub automation changes")
             if pr:
                 git(repo, "merge-base", "--is-ancestor", pr["head"]["sha"], head)
-            target, auth = self.github.git_target(role, directory)
-            ref = "refs/heads/" + branch
-            remote = git(repo, "ls-remote", "--refs", "--", target, ref).decode().strip()
-            previous = ""
-            if remote:
-                previous, remote_ref = remote.split("\t")
-                need(SHA.fullmatch(previous) and remote_ref == ref, "candidate ref advertisement differs")
+            previous = candidate_ref(repo, target, ref)
+            if previous:
                 git(repo, "merge-base", "--is-ancestor", previous, head)
             if pr:
                 need(previous == pr["head"]["sha"], "candidate ref changed since PR read")
-            need(role != "qa" or pr is not None, "QA requires an existing candidate PR")
-            self.write_scope(role, pr=pr)
-            git(repo, *auth, "push", "--no-verify", f"--force-with-lease={ref}:{previous}",
-                "--", target, f"{head}:{ref}")
-            if role == "qa":
-                witness = {"pr": pr["number"], "base": base, "head": head}
-                path = self.root / (attempt["id"] + ".push.json")
-                atomic_json(path, witness)
+            current_column, _, current_attempt = self.write_scope(role, pr=pr)
+            need(current_column == column and current_attempt == attempt
+                 and (pr is not None or self.current_pr(role) is None), "candidate scope changed before push")
+            if previous != head:
+                intent = self.push_intent(role, pr, attempt, previous, head)
+                atomic_json(self.pending, intent)
+                git(repo, *auth, "push", "--no-verify", f"--force-with-lease={ref}:{previous}",
+                    "--", target, f"{head}:{ref}")
+                need(self.reconcile_push(intent, candidate_ref(repo, target, ref)),
+                     "provider did not apply the candidate push")
         return result(f"Updated {ref} to {head}\n")
+
+    def push_intent(self, role, pr, attempt, old, head):
+        return {"operation": "candidate-push", "role": role, "branch": self.branch,
+                "pr": pr["number"] if pr else None, "attempt": attempt["id"], "assignment": attempt["assignment"],
+                "base": self.source["base_sha"], "runtime": self.config["runtime_sha256"],
+                "profile": self.config["profile_sha256"], "old": old, "head": head}
+
+    def reconcile_push(self, intent, current):
+        old, head = intent["old"], intent["head"]
+        need(current in {old, head}, "candidate ref conflicts with the pending push")
+        if intent["role"] == "qa":
+            path = self.root / (intent["attempt"] + ".push.json")
+            saved = decode(protected_file(path).read_bytes()) if os.path.lexists(path) else None
+            if saved == intent:
+                need(current == head, "candidate ref moved after its QA push was witnessed")
+            else:
+                need(saved is None or (saved["pr"], saved["base"], saved["head"]) ==
+                     (intent["pr"], intent["base"], old), "pending push conflicts with the QA witness")
+                if current == head:
+                    atomic_json(path, intent)
+        clear_intent(self.pending)
+        return current == head
 
     def request(self, role, request, sock, deadline):
         need(isinstance(request, dict) and "op" in request)
@@ -983,13 +1129,31 @@ def git(cwd, *args, data=None, timeout=20):
                        disk_limit=MAX_PACK * 2, address_limit=1024 * 1024 * 1024)
 
 
+def candidate_ref(cwd, target, ref):
+    remote = git(cwd, "ls-remote", "--refs", "--", target, ref).decode().strip()
+    if not remote:
+        return ""
+    head, advertised = remote.split("\t")
+    need(SHA.fullmatch(head) and advertised == ref, "candidate ref advertisement differs")
+    return head
+
+
 def atomic_json(path, value):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         temp.write(json.dumps(value).encode())
         temp.flush()
         os.fsync(temp.fileno())
     Path(temp.name).replace(path)
-    fd = os.open(path.parent, os.O_DIRECTORY)
+    sync_directory(path.parent)
+
+
+def clear_intent(path):
+    path.unlink()
+    sync_directory(path.parent)
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:
@@ -1052,7 +1216,8 @@ def verify_release(config):
     runtime_manifest = decode(manifest_path.read_bytes())
     need(runtime_manifest["source_manifest_sha256"] == NATIVE_HASH, "native manifest source differs")
     files = runtime_manifest["files"]
-    need("native_evidence.py" in files and "bin/gh" not in files
+    template = "broker/clients/broker.example.json"
+    need({"native_evidence.py", template} <= files.keys() and "bin/gh" not in files
          and not (runtime / "bin/gh").exists(), "native evidence runtime is incomplete or shadows the provider")
     for relative, fingerprint in files.items():
         path = runtime / relative
@@ -1063,6 +1228,8 @@ def verify_release(config):
     installed = {str(path.relative_to(runtime)) for path in runtime.rglob("*")
                  if path.is_symlink() or not path.is_dir()}
     need(installed == files.keys() | {"manifest.json"}, "unexpected files in native runtime")
+    need(config["branch"] == decode((runtime / template).read_bytes())["branch"],
+         "broker branch differs from the verified release")
     profile = Path(config["profile"])
     need(digest(profile) == config["profile_sha256"], "native profile pin differs")
     data = decode(profile.read_bytes())
@@ -1131,7 +1298,55 @@ PYTHONPATH=src:. python3 -m unittest discover -s tests -v
         bounded_run(sandbox, scratch, SYSTEM_ENV, timeout=105, disk_limit=MAX_PACK * 2)
 
 
+def socket_inode(path):
+    info = path.lstat()
+    need(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid(),
+         "broker socket entry has unexpected type or owner")
+    return info.st_dev, info.st_ino
+
+
+def reclaim_sockets(sockets):
+    stale = {}
+    for role in ROLES:
+        path = sockets / f"{role}.sock"
+        try:
+            inode = socket_inode(path)
+        except FileNotFoundError:
+            continue
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(str(path))
+            except OSError as error:
+                need(error.errno == errno.ECONNREFUSED, "broker socket may still be live")
+            else:
+                raise Held("broker socket already has a live listener")
+        # Linux also lists bound sockets during a legacy broker's bind/listen window.
+        entries = (line.split(maxsplit=7) for line in Path("/proc/net/unix").read_bytes().splitlines()[1:])
+        need(not any(len(row) == 8 and row[7] == os.fsencode(path) for row in entries),
+             "broker socket is still bound")
+        stale[path] = inode
+    for path, inode in stale.items():
+        need(socket_inode(path) == inode, "broker socket changed during startup")
+        path.unlink()
+
+
 def serve(broker, sockets):
+    config_dir(broker.root)
+    config_dir(sockets)
+    fd = os.open(broker.root / "broker.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        lock = os.fstat(fd)
+        need(stat.S_ISREG(lock.st_mode) and lock.st_uid == os.getuid() and stat.S_IMODE(lock.st_mode) == 0o600,
+             "broker lock has unexpected type, owner or mode")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reclaim_sockets(sockets)
+        serve_roles(broker, sockets)
+    finally:
+        os.close(fd)
+
+
+def serve_roles(broker, sockets):
     with selectors.DefaultSelector() as selector:
         active = []
         try:
@@ -1140,7 +1355,7 @@ def serve(broker, sockets):
                 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 try:
                     listener.bind(str(path))
-                    active.append((listener, path))
+                    active.append((listener, path, socket_inode(path)))
                     path.chmod(0o600)
                     listener.listen(8)
                     selector.register(listener, selectors.EVENT_READ, role)
@@ -1153,9 +1368,13 @@ def serve(broker, sockets):
                     with conn:
                         handle(broker, key.data, conn)
         finally:
-            for listener, path in active:
+            for listener, path, inode in active:
                 listener.close()
-                path.unlink()
+                try:
+                    if socket_inode(path) == inode:
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
 
 
 def handle(broker, role, conn):
@@ -1177,7 +1396,7 @@ def handle(broker, role, conn):
 
 def config_dir(path):
     need(path.is_absolute() and path.resolve() == path and path.is_dir()
-         and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o077 == 0,
+         and path.stat().st_uid == os.getuid() and stat.S_IMODE(path.stat().st_mode) == 0o700,
          "broker directory needs mode 0700 and the service UID")
     return path
 

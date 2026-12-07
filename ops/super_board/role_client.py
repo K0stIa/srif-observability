@@ -1,4 +1,3 @@
-"""Standalone client code embedded in each generated role executable."""
 import json
 import os
 from pathlib import Path
@@ -92,33 +91,26 @@ def file_text(name):
 
 def github(path, args):
     inputs, projection, command = None, None, []
+    api = args[:1] == ["api"]
+    create = args[:2] == ["pr", "create"]
     pending = iter(args)
     for arg in pending:
-        if arg in ("--body-file", "-F", "--field", "--input", "--jq", "-q"):
-            value = next(pending, None)
+        flag, equal, value = arg.partition("=")
+        if flag in ("--body-file", "-F", "--field", "--input", "--jq", "-q"):
+            value = value if equal else next(pending, None)
             need(value is not None, "missing flag argument")
-            if arg in ("--jq", "-q"):
+            if flag in ("--jq", "-q"):
                 need(projection is None, "duplicate projection")
                 projection = value
-            elif arg == "--input":
+            elif flag == "--input":
                 need(inputs is None, "duplicate input")
                 inputs = decode(file_text(value))
-            elif arg == "--body-file":
+            elif flag == "--body-file" or create and flag == "-F":
                 command.extend(("--body", file_text(value)))
-            elif value.startswith("body=@"):
+            elif api and value.startswith("body=@"):
                 command.extend(("-f", "body=" + file_text(value[6:])))
             else:
-                command.extend((arg, value))
-        elif arg.startswith("--body-file="):
-            command.extend(("--body", file_text(arg.split("=", 1)[1])))
-        elif arg.startswith(("--input=", "--jq=")):
-            flag, value = arg.split("=", 1)
-            if flag == "--input":
-                need(inputs is None, "duplicate input")
-                inputs = decode(file_text(value))
-            else:
-                need(projection is None, "duplicate projection")
-                projection = value
+                command.extend((flag, value))
         elif arg in ("--body", "-b", "--title", "-t", "--subject", "-f", "--raw-field",
                      "--json", "--repo", "-R", "--head", "--base", "--match-head-commit",
                      "--method", "-X", "--hostname", "-H", "--header", "--add-label",

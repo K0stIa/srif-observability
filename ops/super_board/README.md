@@ -69,7 +69,16 @@ The controller uses the board client for claims, QA transfers, and recovery.
 Each native lane sees only its own role's `gh`, `git` and pathname socket.
 The native prompt and broker config pin `issue-11-define-evidence-manifest-v1`.
 The lane mounts its socket at the same absolute path as on the host. It
-needs a fresh bind after a broker restart.
+needs a fresh bind after a broker restart. Broker startup takes an exclusive
+lock and reclaims stale sockets at the five role paths. A live listener or
+an unexpected entry at those paths holds startup.
+
+The broker persists a candidate push intent before sending Git's update. If
+the result is uncertain, retry the same push from the same protected attempt.
+The broker confirms an applied update from the advertised ref and recovers the
+matching QA witness. An unchanged ref clears an unapplied intent and requests
+a retry. Conflicting refs and other uncertain provider mutations require
+reconciliation before further writes.
 
 The lane launcher uses bubblewrap to give Codex a fresh copy of the pinned
 controller revision, a separate home, and a separate cache and halt file.

@@ -619,8 +619,7 @@ def project_native_sessions_to_ecc_db(cfg: CollectorConfig, observed_sessions=()
         cfg.ecc_db_path.parent.mkdir(parents=True, exist_ok=True)
     items, _, _, _, _, _ = _scan_native_sidecars_and_deliveries(cfg)
     observed_sessions = tuple(observed_sessions)
-    unlinked_ids = {s.session_id for s in observed_sessions if s.namespace == "nasiko_srif" and not s.linked}
-    if not items and not unlinked_ids:
+    if not items and not cfg.ecc_db_path.exists():
         return 0
     conn = sqlite3.connect(str(cfg.ecc_db_path), timeout=2.0)
     try:
@@ -634,22 +633,18 @@ def project_native_sessions_to_ecc_db(cfg: CollectorConfig, observed_sessions=()
               created_at TEXT, updated_at TEXT, last_heartbeat_at TEXT
             )"""
         )
-        # A missing sidecar still leaves a historical ECC row. Remove only its
-        # current canonical label when the snapshot can no longer qualify it;
-        # preserve the delivered turn's identity, clocks, usage and other fields.
-        for sid in unlinked_ids:
-            row = conn.execute(
-                "SELECT task FROM sessions WHERE id=? AND harness='codex-rollout-adapter' "
-                "AND task_group='github-project-2'", (sid,),
-            ).fetchone()
-            if row is not None:
-                title = re.sub(r"(?<=\| )canonical_vio_task=[^ |]*", "canonical_vio_task=null", str(row[0] or ""))
-                title = title.replace("[github-project-2 |", "[unknown |")
-                conn.execute(
-                    "UPDATE sessions SET task=?, task_group='unknown' WHERE id=? "
-                    "AND harness='codex-rollout-adapter' AND task_group='github-project-2' AND task IS ?",
-                    (title, sid, row[0]),
-                )
+        # A session's latest turn cannot qualify an older projected turn. Clear
+        # only derived canonical labels, then restore exact delivery-qualified
+        # links below in this same transaction. All other historical fields stay.
+        def clear_canonical_label(value):
+            title = re.sub(r"(?<=\| )canonical_vio_task=[^ |]*", "canonical_vio_task=null", str(value or ""))
+            return title.replace("[github-project-2 |", "[unknown |")
+
+        conn.create_function("srif_clear_canonical_label", 1, clear_canonical_label)
+        conn.execute(
+            "UPDATE sessions SET task=srif_clear_canonical_label(task), task_group='unknown' "
+            "WHERE harness='codex-rollout-adapter' AND task_group='github-project-2'"
+        )
         projected = 0
         for sc, d_match in items:
             if d_match is None:

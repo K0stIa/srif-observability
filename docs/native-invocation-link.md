@@ -128,6 +128,9 @@ ECC projects only delivery-verified turns. It copies a canonical link from the
 session snapshot only when source session, turn, event and invocation identities
 match that exact delivered sidecar. A later linked turn in a resumed session
 cannot label an earlier delivered turn's timestamps or usage.
+Existing derived ECC canonical labels are cleared and requalified from current
+exact-turn deliveries within one transaction. A newly linked but undelivered
+turn cannot preserve an older turn's label after that older sidecar disappears.
 
 ## Verification scope
 

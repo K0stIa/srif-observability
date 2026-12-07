@@ -516,6 +516,58 @@ class ProjectionIntegrationTests(unittest.TestCase):
             self.assertTrue(next(s for s in restored.sessions if s.session_id == sid).linked)
             self.assertEqual(project_native_sessions_to_ecc_db(cfg, restored.sessions), 1)
 
+    def test_undelivered_linked_resume_cannot_preserve_missing_old_turns_ecc_link(self):
+        helper, doc, sid, event, cfg, normalized, snapshot = self.linked_snapshot_fixture()
+        self.assertEqual(project_native_sessions_to_ecc_db(cfg, snapshot.sessions), 1)
+        with sqlite3.connect(cfg.ecc_db_path) as db:
+            before = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+            columns = [r[1] for r in db.execute("PRAGMA table_info(sessions)")]
+            db.execute("INSERT INTO sessions (id,task,task_group,harness) VALUES (?,?,?,?)",
+                       ("unrelated", "other source", "github-project-2", "blade-native-metadata"))
+        old_path = helper.sessions / (event + ".json")
+        resumed = json.loads(old_path.read_text())
+        old_path.unlink()
+        new_run, new_turn, new_event = (str(uuid.uuid4()) for _ in range(3))
+        resumed.update(turn_id=new_turn, event_id=new_event, event_sha256="f" * 64)
+        resumed["binding"].update(run_id=new_run, task_id="https://github.com/K0stIa/srif_vio/issues/1000")
+        (helper.sessions / (new_event + ".json")).write_text(json.dumps(resumed))
+        # The new turn has a valid independent invocation binding but no native
+        # delivery receipt. The old turn's invocation pin is no longer present.
+        current_invocation = deepcopy(doc)
+        current_invocation["invocation_id"] = new_run
+        current_invocation["canonical_scope"].update(issue_number=1000, item_id="PVTI_resumed", content_id="I_resumed")
+        args = current_invocation["launch"]["argv"]
+        args[args.index("--issue") + 1] = "1000"
+        current_invocation["sessions"][0]["wave_scope"]["issue_number"] = 1000
+        current_invocation["sessions"][0]["native_turns"][0]["turn_id"] = new_turn
+        receipt_raw = json.dumps(current_invocation).encode()
+        (cfg.native_invocation_dir / (new_run + ".json")).write_bytes(receipt_raw)
+        current_cfg = replace(cfg, native_invocation_receipts={new_run: hashlib.sha256(receipt_raw).hexdigest()})
+        board = deepcopy(normalized)
+        new_task = deepcopy(board["tasks"][0])
+        new_task.update(task_id="PVTI_resumed", card_number=1000)
+        new_task["source_observation"].update(item_id="PVTI_resumed", content_id="I_resumed")
+        board["tasks"].append(new_task)
+        with patch("srif_obs.collectors.board_projection.normalize_capture", return_value=board):
+            current = collect_snapshot(current_cfg, snapshot.to_dict())
+        linked_resume = next(s for s in current.sessions if s.session_id == sid)
+        self.assertTrue(linked_resume.linked)
+        self.assertEqual(linked_resume.task_id, "PVTI_resumed")
+        self.assertFalse(linked_resume.source_observation["delivery_verified"])
+        self.assertEqual(project_native_sessions_to_ecc_db(current_cfg, current.sessions), 0)
+        with sqlite3.connect(cfg.ecc_db_path) as db:
+            after = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+            unrelated = db.execute("SELECT task,task_group FROM sessions WHERE id='unrelated'").fetchone()
+        before_values, after_values = dict(zip(columns, before)), dict(zip(columns, after))
+        self.assertIn("canonical_vio_task=null", after_values["task"])
+        self.assertNotIn("PVTI_fixture", after_values["task"])
+        self.assertNotIn("PVTI_resumed", after_values["task"])
+        self.assertEqual(after_values["task_group"], "unknown")
+        for key in columns:
+            if key not in {"task", "task_group"}:
+                self.assertEqual(after_values[key], before_values[key], key)
+        self.assertEqual(unrelated, ("other source", "github-project-2"))
+
 
 if __name__ == "__main__":
     unittest.main()

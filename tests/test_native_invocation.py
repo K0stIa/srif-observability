@@ -221,7 +221,7 @@ class ProcessCaptureTests(unittest.TestCase):
             process.terminate.assert_not_called()
             process.kill.assert_not_called()
 
-    def test_real_rollout_readback_preserves_coarse_clocks_and_excludes_resumed_turn(self):
+    def test_inline_polyglot_sample_readback_and_receipt_preserve_native_clocks(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo = root / "repo"
@@ -255,13 +255,46 @@ class ProcessCaptureTests(unittest.TestCase):
                 {"type": "event_msg", "timestamp": "2026-12-07T08:00:50.600Z",
                  "payload": {"type": "task_complete", "turn_id": later}}]
             path.write_bytes(header + b"".join(json.dumps(r).encode() + b"\n" for r in records))
-            info = path.stat()
-            row = {"session_id": sid, "rollout": str(path), "rollout_fd": {
-                "device": info.st_dev, "inode": info.st_ino, "session_meta_sha256": c.digest(header)}}
-            launch = {"checkout": str(repo), "checkout_head": sha}
+            doc = fixture()
+            wave = repo / c.WAVE
+            wave.parent.mkdir(parents=True)
+            wave.write_text("# synthetic pinned native wave\n")
+            launch = doc["launch"]
+            launch.update(checkout=str(repo), checkout_head=sha,
+                          wave_sha256=c.digest(wave.read_bytes()))
+            cards_arg = ' \n[{"number":999,"title":"synthetic selected card"}]\t'
+            owner = os.getpid()
+            rows = [
+                (owner + 1, owner + 100, "python3", launch["argv"]),
+                (owner + 2, owner + 1, "python3",
+                 ["python3", "-", str(wave), "--config", str(repo / "config.json"),
+                  "--cards", cards_arg, "--single-stage", "--output", str(root / "wave.json"),
+                  "--codex=gpt-6.2-sol", "--review", str(root / "review.json")]),
+                (owner + 3, owner + 2, "python3",
+                 ["python3", "-", str(repo / ".claude/bin/super-board-codex-lane.sh")]),
+                (owner, owner + 3, "codex", ["codex", "exec", "-m", "gpt-6.2-sol", "-C", str(repo)]),
+            ]
+            table = {pid: {"pid": pid, "ppid": ppid, "start_ticks": 101 + i,
+                           "comm": comm, "argv": argv,
+                           "argv_sha256": c.digest(b"\0".join(a.encode() for a in argv) + b"\0")}
+                     for i, (pid, ppid, comm, argv) in enumerate(rows)}
+            doc["root_process"] = {"pid": owner + 1, "start_ticks": 101}
+            doc["started_at"] = "2026-12-07T07:00:00.400Z"
+            # Synthetic /proc metadata models the observed native argv shape;
+            # the append FD and the later native rollout readback are real files.
+            with (path.open("ab"), patch.object(c, "proc", side_effect=table.__getitem__),
+                  patch.object(c, "now", return_value="2026-12-07T07:00:20Z")):
+                sampled = c.sample(table, owner + 1, launch, 999, sessions)
+            self.assertEqual(len(sampled), 1)
+            row = sampled[0]
+            self.assertEqual(row["session_id"], sid)
+            self.assertEqual(row["wave_scope"]["cards_sha256"], c.digest(cards_arg.encode()))
+            self.assertTrue(row["rollout_fd"]["owner_flags"] & os.O_APPEND)
             with patch.object(c.selected_rollout, "ROLLOUTS", sessions):
-                observed = c.completed_turns(row, launch, {"issue_number": 999}, str(uuid.uuid4()),
-                                             "2026-12-07T07:00:00.400Z", "2026-12-07T07:01:00Z")
+                observed = c.completed_turns(row, launch, doc["canonical_scope"], doc["invocation_id"],
+                                             doc["started_at"], doc["ended_at"])
+            doc["sessions"] = [observed]
+            n.validate_receipt(doc, expected_host="synthetic-host", expected_project_id="PVT_fixture")
             self.assertEqual(len(observed["native_turns"]), 1)
             turn = observed["native_turns"][0]
             self.assertEqual(turn["turn_id"], tid)
@@ -335,6 +368,39 @@ class ProcessCaptureTests(unittest.TestCase):
             cards.write_text('[{"number":999}]')
             wave.write_text("changed")
             with self.assertRaises(ValueError):
+                c.selected_wave(chain, launch, 999)
+
+    def test_inline_wave_cards_reject_wrong_multiple_malformed_and_oversized_values(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wave = root / c.WAVE
+            wave.parent.mkdir(parents=True)
+            wave.write_text("# synthetic wave\n")
+            launch = {"checkout": str(root), "wave_sha256": c.digest(wave.read_bytes())}
+            chain = [{"pid": 2, "start_ticks": 10,
+                      "argv": ["python3", "-", str(wave), "--cards", "[]"]},
+                     {"pid": 3, "argv": ["codex", "exec"]}]
+            invalid = (
+                '[{"number":1000}]',
+                '[{"number":999},{"number":1000}]',
+                '[{"number":true}]',
+                '[{"number":"999"}]',
+                '[{"number":999,"number":999}]',
+                '[{"number":999}',
+                '[]',
+                '[{"number":999}]' + ' ' * (1024 * 1024),
+            )
+            for value in invalid:
+                with self.subTest(value=value[:80]):
+                    chain[0]["argv"][-1] = value
+                    with self.assertRaises(ValueError):
+                        c.selected_wave(chain, launch, 999)
+            chain[0]["argv"][-1] = '[{"number":999}]'
+            duplicate = dict(chain[0], pid=4)
+            with self.assertRaisesRegex(ValueError, "ambiguous native selected wave"):
+                c.selected_wave([chain[0], duplicate, chain[1]], launch, 999)
+            wave.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "wave source changed"):
                 c.selected_wave(chain, launch, 999)
 
     def test_nested_codex_is_not_a_native_worker_observation(self):

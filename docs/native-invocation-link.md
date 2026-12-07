@@ -15,9 +15,13 @@ qualifies when all of the following are observed together:
 1. The native `codex exec` process is descended from that exact PID/start-time
    identity. A nested Codex command launched inside another Codex process is
    excluded.
-2. An ancestor is the pinned `super-board-codex-wave.sh` script. Its actual
-   `--cards` file contains exactly the selected issue. The script bytes match
-   the deployment manifest. The observer reads no process environment or stdin.
+2. An ancestor is the pinned `super-board-codex-wave.sh` script, including its
+   native `python3 - SCRIPT` invocation. Following that script's CLI contract,
+   `--cards` supplies an inline JSON array when its value starts with `[` after
+   leading whitespace; otherwise it names a JSON file. The bounded original
+   argument or file bytes must contain exactly the selected issue and are
+   hashed without whitespace normalization. The script bytes match the
+   deployment manifest. The observer reads no process environment or stdin.
 3. The Codex process has the rollout JSONL open for writing in append mode.
    The owner's `/proc/.../fdinfo` flags are recorded; a read-only history reader
    cannot qualify. The kernel FD and path refer to the same device/inode.

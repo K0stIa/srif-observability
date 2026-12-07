@@ -51,3 +51,5 @@ Every attempted capture is immutable. The current pointer advances on source fai
 Use the [native admission capture](docs/blade-capture.md) for qualified session metadata and the [proof-factory observer](docs/proof-runtime.md) for independent queue, review, byte-binding and completion receipts. Both reuse an existing authorized SSH channel. Native clocks stay unknown when absent; runtime receipt statuses do not become scientific verdicts or canonical task-state writes.
 
 For newly executed Codex workers, use the [native session observation runbook](docs/native-session-observation.md). Each delivered event has its own pinned readback receipt, initial session revisions remain separate from tested code, and an external task label does not establish a canonical task link.
+
+For an explicitly launched selected Project 2 dispatch, the [native invocation observer](docs/native-invocation-link.md) records actual process ancestry and open rollout FDs. Its separately pinned receipt can bind an observed session to the exact canonical item without giving the dashboard task-state authority.

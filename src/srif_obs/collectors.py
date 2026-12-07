@@ -348,6 +348,9 @@ class CollectorConfig:
     fleet_runtime_receipt_sha256: str | None = None
     native_delivery_receipt_sha256: str | None = None
     native_delivery_receipts: dict[str, str] = field(default_factory=dict)
+    native_invocation_dir: Path | None = None
+    native_invocation_receipts: dict[str, str] = field(default_factory=dict)
+    native_invocation_host: str | None = None
     github_history_projection_path: Path | None = None
     github_history_capture_path: Path | None = None
     github_history_projection_sha256: str | None = None
@@ -595,7 +598,7 @@ def _scan_native_sidecars_and_deliveries(
     return results, trunc, obs, skipped, inacc, reasons
 
 
-def project_native_sessions_to_ecc_db(cfg: CollectorConfig) -> int:
+def project_native_sessions_to_ecc_db(cfg: CollectorConfig, observed_sessions=()) -> int:
     """Durably upsert validated codex-rollout-adapter sessions into derived scoped ECC replica."""
     if not cfg.ecc_db_path.parent.exists():
         cfg.ecc_db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -621,7 +624,11 @@ def project_native_sessions_to_ecc_db(cfg: CollectorConfig) -> int:
             sid = str(sc["session_id"])
             binding = sc["binding"]
             ext_task = binding.get("task_id")
-            t_domain = "linear-infrastructure" if ext_task == "WOR-256" else "unknown"
+            observed = next((s for s in observed_sessions if s.session_id == sid
+                             and s.namespace == "nasiko_srif" and s.linked and s.task_id
+                             and s.source_observation.get("task_link", {}).get("task_id") == s.task_id), None)
+            canonical = observed.task_id if observed else None
+            t_domain = "github-project-2" if canonical else ("linear-infrastructure" if ext_task == "WOR-256" else "unknown")
             revision_scope = _native_revision_scope(binding)
             parsed_usage = _validate_usage(sc.get("observed_usage"))
             if parsed_usage is not None:
@@ -642,7 +649,7 @@ def project_native_sessions_to_ecc_db(cfg: CollectorConfig) -> int:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     sid,
-                    f"{ext_task} [{t_domain} | canonical_vio_task=null | revision_scope={revision_scope}"
+                    f"{ext_task} [{t_domain} | canonical_vio_task={canonical or 'null'} | revision_scope={revision_scope}"
                     " | tested_sha=unknown | codex-rollout-adapter]",
                     "K0stIa/srif_vio",
                     t_domain,
@@ -2225,6 +2232,11 @@ def collect_snapshot(
     prior_native_sess = _prior_by_id(previous_snapshot, "sessions", "nasiko_srif", "session_id", _hydrate_session)
     native_merged: dict[str, SessionObservation] = {}
     native_items, native_trunc, native_obs, native_skipped, native_inacc, native_reasons = _scan_native_sidecars_and_deliveries(cfg)
+    from .native_invocation import load_receipts, canonical_link
+    invocation_rows, invocation_reasons = load_receipts(
+        cfg.native_invocation_dir, cfg.native_invocation_receipts,
+        cfg.native_invocation_host, cfg.board_expected_project_id)
+    native_reasons.extend(invocation_reasons)
     native_handled = 0
 
     for sc, d_match in native_items:
@@ -2233,7 +2245,8 @@ def collect_snapshot(
         cand_sha = str(binding["candidate_sha"])
         turn_id = str(sc["turn_id"])
         ext_task = binding.get("task_id")
-        t_domain = "linear-infrastructure" if ext_task == "WOR-256" else None
+        task_link = canonical_link(sc, invocation_rows.get(sid), tasks)
+        t_domain = "github-project-2" if task_link else ("linear-infrastructure" if ext_task == "WOR-256" else None)
         parsed_usage = _validate_usage(sc.get("observed_usage"))
         if parsed_usage is not None:
             tot, fresh_tok, cached_tok, out_tok = parsed_usage
@@ -2245,7 +2258,7 @@ def collect_snapshot(
         note_parts = [f"task={ext_task}" if ext_task else "task=null"]
         if t_domain:
             note_parts.append(f"domain={t_domain}")
-        note_parts.append("canonical_vio_task_id=null")
+        note_parts.append("canonical_vio_task_id=" + (task_link["task_id"] if task_link else "null"))
         revision_scope = _native_revision_scope(binding)
         note_parts.append(f"revision_scope={revision_scope}")
         note_parts.append("tested_sha=unknown")
@@ -2263,10 +2276,10 @@ def collect_snapshot(
             namespace="nasiko_srif",
             source_kind="codex-rollout-adapter",
             repository=repo_name,
-            task_id=None,
+            task_id=task_link["task_id"] if task_link else None,
             worktree=binding.get("repo_root"),
             sha=cand_sha if revision_scope == "invocation_pre_post_head" else None,
-            linked=False,
+            linked=task_link is not None,
             execution=ExecutionStatus.COMPLETED,
             provenance=Provenance.VERIFIED if d_match else Provenance.UNVERIFIED,
             timestamps=Timestamps(
@@ -2274,9 +2287,12 @@ def collect_snapshot(
                 source_at=sc["started_at"],
                 execution_at=sc["ended_at"],
             ),
-            link_reason="no inferred canonical VIO task join",
+            link_reason=("linked: pinned selected invocation, observed process lineage and open rollout FD, exact canonical item"
+                         if task_link else "no inferred canonical VIO task join"),
             note="; ".join(note_parts),
             run_id=str(binding["run_id"]),
+            host=task_link["host"] if task_link else None,
+            role=task_link["role"] if task_link else None,
             base_sha=cand_sha if revision_scope == "session_initial_revision" else None,
             source_observation={
                 "revision_basis": (binding.get("revision_basis") if binding.get("revision_basis")
@@ -2289,6 +2305,7 @@ def collect_snapshot(
                 "turn_id": turn_id,
                 "event_id": sc["event_id"],
                 "native_usage": _native_usage_metadata(sc.get("observed_usage")),
+                "task_link": task_link,
             },
         )
         native_handled += 1

@@ -56,6 +56,9 @@ def main() -> int:
         fleet_runtime_receipt_sha256=raw_cfg.get("fleet_runtime_receipt_sha256"),
         native_delivery_receipt_sha256=raw_cfg.get("native_delivery_receipt_sha256"),
         native_delivery_receipts=raw_cfg.get("native_delivery_receipts", {}),
+        native_invocation_dir=Path(raw_cfg["native_invocation_dir"]) if raw_cfg.get("native_invocation_dir") else None,
+        native_invocation_receipts=raw_cfg.get("native_invocation_receipts", {}),
+        native_invocation_host=raw_cfg.get("native_invocation_host"),
         github_history_projection_path=Path(raw_cfg["github_history_projection_path"]) if raw_cfg.get("github_history_projection_path") else None,
         github_history_capture_path=Path(raw_cfg["github_history_capture_path"]) if raw_cfg.get("github_history_capture_path") else None,
         github_history_projection_sha256=raw_cfg.get("github_history_projection_sha256"),
@@ -82,8 +85,8 @@ def main() -> int:
 
     try:
         from srif_obs.collectors import project_native_sessions_to_ecc_db
-        project_native_sessions_to_ecc_db(cfg)
         snapshot = collect_snapshot(cfg, previous_snapshot=prev_snap)
+        project_native_sessions_to_ecc_db(cfg, snapshot.sessions)
         if cfg.blade_capture_path is not None or any(s.namespace == "blade_native" for s in snapshot.sessions):
             snapshot.sources.append(project_blade_sessions_to_ecc_db(cfg.ecc_db_path, snapshot.sessions, snapshot.generated_at))
         frozen_proj = None

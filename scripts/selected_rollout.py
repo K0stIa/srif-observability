@@ -224,6 +224,10 @@ def _observe(raw, meta, root):
             if "start" in turn and turn["start"] != at:
                 raise ValueError("conflicting turn start")
             turn["start"] = at
+            try:
+                turn["start_event"] = _stamp(outer)
+            except ValueError:
+                turn["start_event"] = None
             turn["start_seconds"] = type(payload.get("started_at")) is int
             if cumulative is not None:
                 turn["baseline"] = cumulative.copy()
@@ -256,6 +260,10 @@ def _observe(raw, meta, root):
             if "end" in turn and turn["end"] != at:
                 raise ValueError("conflicting turn completion")
             turn["end"] = at
+            try:
+                turn["end_event"] = _stamp(outer)
+            except ValueError:
+                turn["end_event"] = None
             turn["end_seconds"] = type(payload.get("completed_at")) is int
         elif kind == "response_item" and event in {"function_call", "custom_tool_call"} and current is not None:
             call_id, name = payload.get("call_id"), payload.get("name")
@@ -270,7 +278,7 @@ def _observe(raw, meta, root):
     return list(turns.values())
 
 
-def project(rollout, binding):
+def project(rollout, binding, *, expected_file_identity=None, expected_header_sha256=None):
     path = Path(rollout).resolve(strict=True)
     if not path.is_relative_to(ROLLOUTS.resolve()) or not path.name.startswith("rollout-") or path.suffix != ".jsonl":
         raise ValueError("select an actual file inside the configured Codex sessions directory")
@@ -279,6 +287,8 @@ def project(rollout, binding):
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_BYTES:
             raise ValueError("unsupported rollout file ownership, kind or size")
+        if expected_file_identity is not None and (info.st_dev, info.st_ino) != expected_file_identity:
+            raise ValueError("rollout parser opened a different observed file identity")
         meta = None
         for _ in range(16):
             line = source.readline(4 * 1024 * 1024 + 1)
@@ -288,6 +298,8 @@ def project(rollout, binding):
             if not isinstance(entry, dict):
                 raise ValueError("invalid rollout header record")
             if entry.get("type") == "session_meta":
+                if expected_header_sha256 is not None and hashlib.sha256(line).hexdigest() != expected_header_sha256:
+                    raise ValueError("rollout parser read a different observed session header")
                 meta = _meta(entry.get("payload", {}))
                 break
         if meta is None:

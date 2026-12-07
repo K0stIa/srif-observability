@@ -34,7 +34,9 @@ ln -s "$state/native" "$ctl/.claude/super-board"
 For an inactive update, pass `--replace-inactive` and repoint the dedicated
 `bin` and `skills` links to the new release. The installer locks against
 dispatch and refuses to rebind while activation or an unfinished journal
-is present. Leave earlier releases available for inspection. The launcher
+is present. Completed journals keep their original release and source
+digests and still apply to the same card, repository, project and actors.
+Leave earlier releases available for inspection. The launcher
 runs outside the release, disables Python bytecode, and verifies each
 installed file and the complete file set before loading the dispatcher.
 
@@ -61,6 +63,17 @@ Provision the standalone Codex binaries listed in `activation.example.json`
 under `$cfg/codex/bin` and a dedicated model-only auth file with mode 0600 at
 `$cfg/codex/auth.json`. Treat anything visible to the lane as readable by
 the candidate, including its client files and model auth file.
+
+The candidate runs in its own network namespace. Minis needs unprivileged
+user namespaces, `bwrap`, `slirp4netns`, `nft`, `ip`, `nsenter`, and access
+to `/dev/net/tun`. The lane uses the configured upstream IPv4 resolvers from
+`/run/systemd/resolve/resolv.conf`. Its outbound filter permits their DNS
+ports and public IPv4 HTTPS. It denies the host's IPv4 addresses as observed
+at launch, private and reserved ranges, and external IPv6. Slirp disables
+the host loopback and DNS aliases. The candidate can use its own loopback.
+The launcher holds before candidate execution if isolation setup fails.
+Verify the live network boundary and authenticated Codex egress on minis
+before activation.
 
 Verify the role clients at their actual service boundary. They must keep
 GitHub credentials server-side and enforce the repository, card, and allowed
@@ -105,7 +118,9 @@ and OpenHands review. The gate independently checks the human approval.
 
 Inspect `$state/issue-11/run-*/attempt.json` and the native halt and transfer
 records on a failure. The next tick reconciles an unfinished attempt before
-fresh source authorization. A verified merge of the journaled PR and head
+fresh source authorization. A preflight attempt that never launched can
+settle after a board change if its claim is absent or still exact. A verified
+merge of the journaled PR and head
 can close the issue, move the card to Done, and release its claim after `main` advances.
 An unknown launch, stale assignment, or ambiguous write preserves the
 journal and holds for operator reconciliation. After recovery, sync the

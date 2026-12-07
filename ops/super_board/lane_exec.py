@@ -39,11 +39,12 @@ def prepare(folder, controller, profile, runtime, source, scope):
 
 
 def sandbox_command(command, *, folder, root, config, runtime, clients, codex, auth, output, env):
-    argv = ["/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
+    argv = ["/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-user", "--unshare-net",
+            "--unshare-pid", "--unshare-ipc",
             "--unshare-uts", "--clearenv", "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
-    for filename in ("hosts", "nsswitch.conf", "resolv.conf", "ld.so.cache", "ssl/certs/ca-certificates.crt"):
+    for filename in ("hosts", "nsswitch.conf", "ld.so.cache", "ssl/certs/ca-certificates.crt"):
         path = Path("/etc") / filename
         argv += ["--ro-bind", str(path.resolve(strict=True)), str(path)]
     for source, target in ((runtime, runtime), (config, config), (clients, "/lane/clients"),
@@ -67,10 +68,11 @@ def sandbox_command(command, *, folder, root, config, runtime, clients, codex, a
 
 
 def lane_command(command, root, config, runtime, output, env):
-    return sandbox_command(
+    sandbox = sandbox_command(
         command, folder=Path(env["SB_INFRA_LANE"]), root=root, config=config, runtime=runtime,
         clients=Path(env["PATH"].split(":")[0]), codex=Path(env["SB_INFRA_CODEX"]),
         auth=Path(env["SB_INFRA_CODEX_AUTH"]), output=output, env=env)
+    return ["/usr/bin/python3", "-IB", str(runtime / "lane_network.py"), *sandbox]
 
 
 def read_result(path):

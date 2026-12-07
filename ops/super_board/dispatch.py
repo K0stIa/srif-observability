@@ -213,6 +213,9 @@ def activation_binding(binding):
 
 def execution_envs(board, activation, current):
     require(activation["source"] == current, "activation binding has stale source identity")
+    tun = Path("/dev/net/tun")
+    require(tun.is_char_device() and os.access(tun, os.R_OK | os.W_OK),
+            "private candidate networking requires access to /dev/net/tun")
     scope = board.scope
     board_actor = scope["board_id"], scope["board_login"]
     publisher = scope["publisher_id"], scope["publisher_login"]
@@ -428,8 +431,8 @@ def finish(board, record, path, native):
         require(owned_assignment(board, issue, actor, record["assignment"]),
                 "assignment no longer belongs to this attempt")
     if phase == "preflight":
-        require(board.column(issue) == card["status"] and board.issue_state(issue)["state"] == "open",
-                "unlaunched card changed; preserve its claim")
+        require(record["started"] is False, "preflight journal has ambiguous launch state")
+        record["outcome"] = {"column": board.column(issue), "finalStatus": "unlaunched"}
     if phase == "launching":
         require(assigned, "assignment no longer belongs to this attempt")
         column = board.column(issue)
@@ -473,14 +476,23 @@ def finish(board, record, path, native):
     save(path, record)
 
 
+def journal_scope_matches(record, scope, terminal):
+    revision_keys = {"base_sha", "tree_sha"} if "source" not in record else set()
+    stored = {key: value for key, value in record["scope"].items() if key not in revision_keys}
+    if stored == scope:
+        return True
+    release_keys = {"profile_sha256", "runtime_sha256"}
+    return (record["phase"] == terminal
+            and all(re.fullmatch(r"[0-9a-f]{64}", stored.get(key, "")) for key in release_keys)
+            and {key: value for key, value in stored.items() if key not in release_keys}
+            == {key: value for key, value in scope.items() if key not in release_keys})
+
+
 def attempts_for(root, scope):
     attempts = []
     for path in sorted(root.glob("run-*/attempt.json")):
         record = read_json(path)
-        stored = record["scope"]
-        if "source" not in record:
-            stored = {key: value for key, value in stored.items() if key not in {"base_sha", "tree_sha"}}
-        require(stored == scope and record.get("id", path.parent.name) == path.parent.name,
+        require(journal_scope_matches(record, scope, "settled") and record.get("id", path.parent.name) == path.parent.name,
                 "journal belongs to another profile or run")
         source = record.get("source", record["scope"])
         card = record["card"]
@@ -607,27 +619,29 @@ def transact(board, scope, source, card, lock_fd, native, lanes, root, attempts,
     finish(board, record, path, native)
 
 
+def admission_eligible(board, issue):
+    return (board.dependency_graph().get(str(issue), {}).get("runnable") is True
+            and board.issue_state(issue)["state"] == "open"
+            and board.column(issue) == "Backlog" and not board.assignees(issue))
+
+
 def admit(board, issue, journal, scope, requested, source=None, authorize=None):
     if journal.exists():
         record = read_json(journal)
-        recorded_scope = {key: value for key, value in record["scope"].items()
-                          if key not in {"base_sha", "tree_sha"}}
-        require(recorded_scope == scope and record["phase"] in {"pending", "confirmed"},
+        require(journal_scope_matches(record, scope, "confirmed") and record["phase"] in {"pending", "confirmed"},
                 "admission journal has different profile or phase")
         if record["phase"] == "confirmed":
             return True
     else:
         if not requested:
             return False
-        require(board.column(issue) == "Backlog" and not board.assignees(issue)
-                and board.issue_state(issue)["state"] == "open"
-                and board.dependency_graph().get(str(issue), {}).get("runnable") is True,
+        require(admission_eligible(board, issue),
                 "admission requires the selected open, runnable Backlog card")
         if source is not None:
             require(revision(board, board.scope) == source, "source changed before admission")
             authorize()
         board.checkpoint()
-        require(board.column(issue) == "Backlog" and not board.assignees(issue), "card changed before admission")
+        require(admission_eligible(board, issue), "card changed before admission")
         save(journal, {"scope": scope, "source": source, "phase": "pending"})
         board.cmd([*board.card, "move-once", str(issue), "Ready"])
     require(board.column(issue) == "Ready" and not board.assignees(issue), "Ready admission write outcome ambiguous")

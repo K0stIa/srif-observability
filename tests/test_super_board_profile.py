@@ -2,8 +2,10 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from hashlib import sha256
 from contextlib import nullcontext
 from dataclasses import replace
@@ -35,6 +37,14 @@ QA_RETURN = dict(status="bounced", column="QA", qaReceipt=None, qaReturn={
     "issue_comment": 801, "pr_comment": 802,
 })
 NATIVE = Path(os.environ.get("SRIF_SUPER_BOARD_NATIVE", "/nonexistent"))
+READY_SLIRP = """#!/usr/bin/python3 -B
+import os, select, sys
+ready, stop = (int(next(arg.split("=")[1] for arg in sys.argv if arg.startswith(key)))
+               for key in ("--ready-fd=", "--exit-fd="))
+os.write(ready, b"1")
+os.close(ready)
+select.select([stop], [], [])
+"""
 
 
 def load(path):
@@ -155,6 +165,27 @@ class DispatchTest(TestCase):
             self.assertTrue(dispatch.admit(board, 11, journal, SCOPE, requested=True))
             board.cmd.assert_called_once_with(["card", "move-once", "11", "Ready"])
 
+    def test_admission_holds_if_issue_closes_or_dependencies_change_during_revision(self):
+        for drift in ("closed", "blocked"):
+            with self.subTest(drift=drift), TemporaryDirectory() as directory:
+                journal = Path(directory) / "admission.json"
+                board = self.board_for_claim()
+                board.card = ["card"]
+                board.column.return_value = "Backlog"
+                board.dependency_graph.return_value = {"11": {"runnable": True}}
+
+                def revision(*_):
+                    if drift == "closed":
+                        board.issue_state.return_value = {"state": "closed"}
+                    else:
+                        board.dependency_graph.return_value = {"11": {"runnable": False}}
+                    return SOURCE
+
+                with mock.patch("dispatch.revision", side_effect=revision), self.assertRaises(ValueError):
+                    dispatch.admit(board, 11, journal, SCOPE, True, SOURCE, mock.Mock())
+                self.assertFalse(journal.exists())
+                board.cmd.assert_not_called()
+
     def test_cross_profile_state_refused_without_mutation(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -212,7 +243,7 @@ class LifecycleTest(TestCase):
     board_for_claim = staticmethod(DispatchTest.board_for_claim)
     journal = DispatchTest.journal
     def test_claim_or_column_drift_during_source_reads_prevents_spawn(self):
-        for drift in ("column", "assignment"):
+        for drift in ("column", "column-unassigned", "closed", "assignment"):
             with self.subTest(drift=drift), TemporaryDirectory() as directory:
                 root = Path(directory)
                 board = self.board_for_claim()
@@ -222,8 +253,10 @@ class LifecycleTest(TestCase):
                 board.assignment_matches.side_effect = lambda _, __, stored, current: stored == current
 
                 def source_after_drift(*args):
-                    if drift == "column":
+                    if drift.startswith("column"):
                         board.column.return_value = "QA"
+                    if drift == "closed":
+                        board.issue_state.return_value = {"state": "closed"}
                     return SOURCE
 
                 with (mock.patch("dispatch.prepare", return_value=root),
@@ -234,8 +267,30 @@ class LifecycleTest(TestCase):
                     dispatch.transact(board, SCOPE, SOURCE, REVIEW, 15, mock.Mock(), LANES, root, [], mock.Mock())
                 launch.assert_not_called()
                 board.edit_claim.assert_called_once_with(11, "--add-assignee")
-                state = json.loads(next(root.glob("run-*/attempt.json")).read_text())
+                journal = next(root.glob("run-*/attempt.json"))
+                state = json.loads(journal.read_text())
                 self.assertEqual((state["phase"], state["assignment"], state["started"]), ("preflight", {"id": 1}, False))
+                claimed = [] if drift == "column-unassigned" else [SCOPE["board_id"]]
+                board.assignees.side_effect = lambda _: list(claimed)
+                board.assignment_event.side_effect = None
+                board.assignment_event.return_value = {"id": 2 if drift == "assignment" else 1}
+                board.edit_claim.reset_mock()
+                board.edit_claim.side_effect = lambda *_: claimed.clear()
+                indexed = dispatch.attempts_for(root, SCOPE)
+                if drift == "assignment":
+                    with self.assertRaises(ValueError):
+                        dispatch.recover(board, indexed, mock.Mock())
+                    self.assertEqual(json.loads(journal.read_text()), state)
+                    board.edit_claim.assert_not_called()
+                else:
+                    self.assertTrue(dispatch.recover(board, indexed, mock.Mock()))
+                    self.assertEqual(json.loads(journal.read_text())["phase"], "settled")
+                    self.assertEqual(claimed, [])
+                    if drift == "column-unassigned":
+                        board.edit_claim.assert_not_called()
+                    else:
+                        board.edit_claim.assert_called_once_with(11, "--remove-assignee")
+                board.cmd.assert_not_called()
 
     def test_qa_receipt_beats_halted_wave_before_and_after_board_write(self):
         for mutation_applied in (False, True):
@@ -369,6 +424,116 @@ class LifecycleTest(TestCase):
 
 
 class HostBoundaryTest(TestCase):
+    def test_network_gate_holds_before_candidate_exec_when_helper_closes(self):
+        for helper_code in ("exit 0", "exec sleep 30"):
+            with self.subTest(helper_code=helper_code), TemporaryDirectory() as directory:
+                path = Path(directory)
+                helper = path / "slirp"
+                helper.write_text(f"#!/bin/sh\n{helper_code}\n")
+                helper.chmod(0o700)
+                result = self.network_control(path, helper, "raise AssertionError('candidate started')")
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertIn("network helper did not become ready", result.stderr)
+                self.assertNotIn("candidate started", result.stderr)
+
+    def test_candidate_cannot_connect_to_host_canary(self):
+        with TemporaryDirectory() as directory, socket.socket() as canary:
+            path = Path(directory)
+            helper = path / "slirp"
+            helper.write_text(READY_SLIRP)
+            helper.chmod(0o700)
+            canary.bind(("127.0.0.1", 0))
+            canary.listen()
+            port = canary.getsockname()[1]
+            with socket.create_connection(("127.0.0.1", port), timeout=2):
+                connection, _ = canary.accept()
+                connection.close()
+            result = self.network_control(path, helper, f"""
+import socket
+try:
+    socket.socket(socket.AF_PACKET, socket.SOCK_RAW).close()
+except PermissionError:
+    pass
+else:
+    raise AssertionError("candidate has raw packet access")
+try:
+    socket.create_connection(("127.0.0.1", {port}), timeout=1).close()
+except OSError:
+    print("host canary blocked")
+else:
+    raise AssertionError("host canary reachable")
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "host canary blocked")
+
+    def test_candidate_children_stop_when_the_network_helper_exits(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            helper = path / "slirp"
+            helper.write_text(READY_SLIRP.replace("select.select([stop], [], [])", f"""
+from pathlib import Path
+import time
+while not Path({str(path / 'repo/started')!r}).exists():
+    time.sleep(0.01)
+"""))
+            helper.chmod(0o700)
+            result = self.network_control(path, helper, """
+from pathlib import Path
+import subprocess
+import time
+subprocess.Popen(["/bin/sh", "-c", "sleep 2; touch survived"])
+Path("started").touch()
+time.sleep(30)
+""")
+            self.assertEqual(result.returncode, 75, result.stderr)
+            self.assertIn("network helper exited while the candidate was running", result.stderr)
+            self.assertTrue((path / "repo/started").exists())
+            self.assertFalse((path / "repo/survived").exists())
+
+    def test_supervisor_death_closes_gate_and_stops_helper(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            helper = path / "slirp"
+            helper.write_text(READY_SLIRP[:READY_SLIRP.index("os.write")] + f"""
+from pathlib import Path
+Path({str(path / "helper-started")!r}).touch()
+select.select([stop], [], [])
+Path({str(path / "helper-stopped")!r}).touch()
+""")
+            helper.chmod(0o700)
+            argv = self.network_control_command(path, helper, "raise AssertionError('candidate started')")
+            with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as supervisor:
+                try:
+                    deadline = time.monotonic() + 3
+                    while not (path / "helper-started").exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue((path / "helper-started").exists())
+                finally:
+                    supervisor.kill()
+                _, stderr = supervisor.communicate(timeout=3)
+            self.assertEqual(supervisor.returncode, -9)
+            self.assertNotIn("candidate started", stderr)
+            self.assertTrue((path / "helper-stopped").exists())
+
+    def network_control(self, folder, helper, script):
+        return subprocess.run(self.network_control_command(folder, helper, script),
+                              capture_output=True, text=True, timeout=7)
+
+    def network_control_command(self, folder, helper, script):
+        for name in ("repo", "home", "state", "clients", "codex", "output"):
+            (folder / name).mkdir()
+        for name in ("profile.json", "auth.json"):
+            (folder / name).write_text("{}")
+        env = dispatch.board_env(folder / "clients", folder / "state", SCOPE["repository"])
+        argv = lane_exec.sandbox_command(["/usr/bin/python3", "-B", "-c", script],
+                                         folder=folder, root=Path("/mnt/controller"),
+                                         config=folder / "profile.json", runtime=OPS, clients=folder / "clients",
+                                         codex=folder / "codex", auth=folder / "auth.json", output=folder / "output",
+                                         env=env)
+        runner = ("import sys; sys.path.insert(0, sys.argv[1]); import lane_network as network; "
+                  "network.SLIRP = sys.argv[2]; network.SETUP_TIMEOUT = 2; network.main(sys.argv[3:])")
+        return [sys.executable, "-IB", "-c", runner, str(OPS), str(helper), *argv]
+
     def test_transport_pins_reject_changed_git_or_unlisted_path_entries(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -429,7 +594,6 @@ print(json.dumps({"board_paths_visible": False, "host_proc_visible": False, "can
                 folder=lane, root=root, config=path / "profile.json", runtime=path / "runtime",
                 clients=path / "clients", codex=path / "codex", auth=path / "auth.json", output=path / "output",
                 env=dict(env, GH_TOKEN="synthetic", SB_INFRA_LANE="synthetic"))
-            command.insert(1, "--unshare-net")
             observed = subprocess.run(command, capture_output=True, text=True, timeout=15)
             self.assertEqual(observed.returncode, 0, observed.stderr)
             self.assertEqual(json.loads(observed.stdout),
@@ -493,9 +657,64 @@ class NativeContractTest(TestCase):
         with self.assertRaisesRegex(ValueError, "installed runtime file changed"):
             install.verify_runtime(self.release, self.digest)
 
+    def test_rebound_release_uses_completed_journals_without_rewriting_them(self):
+        checkout = self.root / "source"
+        shutil.copytree(OPS, checkout)
+        env = {**os.environ, "HOME": str(self.root)}
+        installer = [sys.executable, "-B", str(checkout / "install.py"), "--native", str(NATIVE)]
+        binding = self.root / ".config/super-board/srif-observability/binding.json"
+
+        def current_scope():
+            bound = json.loads(binding.read_text())
+            return dict(SCOPE, profile_sha256=bound["profile_sha256"], runtime_sha256=bound["runtime_sha256"])
+
+        subprocess.run(installer, env=env, capture_output=True, check=True)
+        previous = current_scope()
+        root = self.root / ".local/state/super-board/srif-observability/issue-11"
+        root.mkdir()
+        attempt = DispatchTest.journal(self, root, "settled", scope=previous)
+        admission = root / "admission.json"
+        qa_transfer.save(admission, {"scope": previous, "source": SOURCE, "phase": "confirmed"})
+        before = {path: path.read_bytes() for path in (attempt, admission)}
+        for filename in ("dispatch.py", "profile.json"):
+            with (checkout / filename).open("a") as changed:
+                changed.write("\n")
+
+        subprocess.run([*installer, "--replace-inactive"], env=env, capture_output=True, check=True)
+        current = current_scope()
+        for key in ("profile_sha256", "runtime_sha256"):
+            self.assertNotEqual(previous[key], current[key])
+        board = DispatchTest.board_for_claim()
+        board.column.return_value = "Ready"
+        indexed = dispatch.attempts_for(root, current)
+        self.assertFalse(dispatch.recover(board, indexed, mock.Mock()))
+        self.assertTrue(dispatch.admit(board, 11, admission, current, False))
+        with mock.patch("dispatch.result_status"), mock.patch("dispatch.subprocess.run") as launch:
+            dispatch.transact(board, current, SOURCE, CARD, 15, mock.Mock(), LANES,
+                              root, [record for _, record in indexed], mock.Mock())
+        launch.assert_not_called()
+        board.cmd.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+        for path, phase in ((attempt, "launching"), (admission, "pending")):
+            qa_transfer.save(path, dict(json.loads(before[path]), phase=phase))
+        rebind = subprocess.run([*installer, "--replace-inactive"], env=env, capture_output=True)
+        self.assertNotEqual(rebind.returncode, 0)
+        self.assertEqual(current_scope(), current)
+        with self.assertRaises(ValueError):
+            dispatch.attempts_for(root, current)
+        with self.assertRaises(ValueError):
+            dispatch.admit(board, 11, admission, current, True)
+        board.cmd.assert_not_called()
+
     def test_native_lane_grants_only_its_state_in_the_model_permissions(self):
         if not Path("/usr/bin/bwrap").is_file():
             self.skipTest("minis bubblewrap is required")
+        helper = self.root / "slirp"
+        helper.write_text(READY_SLIRP)
+        helper.chmod(0o700)
+        network = self.release / "lane_network.py"
+        network.write_text(network.read_text().replace('SLIRP = "/usr/bin/slirp4netns"', f"SLIRP = {str(helper)!r}"))
         controller = self.root / "controller"
         controller.mkdir()
         subprocess.run(["git", "init", "--quiet", str(controller)], check=True)

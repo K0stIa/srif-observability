@@ -12,7 +12,8 @@ from launch import fingerprint, verify_runtime
 from qa_transfer import atomic_write
 
 SOURCE = Path(__file__).resolve().parent
-FILES = ("dispatch.py", "launch.py", "lane_exec.py", "qa_transfer.py", "native_evidence.py", "scope.json")
+FILES = ("dispatch.py", "launch.py", "lane_exec.py", "lane_network.py", "qa_transfer.py", "native_evidence.py",
+         "scope.json")
 SLUG = "srif-observability"
 
 

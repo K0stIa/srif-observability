@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import itertools
@@ -347,6 +347,7 @@ class CollectorConfig:
     c000_receipt_sha256: str | None = None
     fleet_runtime_receipt_sha256: str | None = None
     native_delivery_receipt_sha256: str | None = None
+    native_delivery_receipts: dict[str, str] = field(default_factory=dict)
     github_history_projection_path: Path | None = None
     github_history_capture_path: Path | None = None
     github_history_projection_sha256: str | None = None
@@ -411,6 +412,21 @@ def _validate_usage(usage: Any) -> tuple[int, int, int, int] | None:
     return in_tok + out_tok, in_tok - cached_tok, cached_tok, out_tok
 
 
+def _native_revision_scope(binding: dict[str, Any]) -> str:
+    scope = binding.get("revision_scope")
+    return scope if scope in ("session_initial_revision", "invocation_pre_post_head") else "legacy_unspecified"
+
+
+def _native_usage_metadata(usage: Any) -> dict[str, int | None] | None:
+    if not isinstance(usage, dict):
+        return None
+    return {
+        key: value if type(value) is int and 0 <= value < 2**64 else None
+        for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens")
+        for value in (usage.get(key),)
+    }
+
+
 def _scan_native_sidecars_and_deliveries(
     cfg: CollectorConfig,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any] | None]], bool, int, int, int, list[str]]:
@@ -419,6 +435,20 @@ def _scan_native_sidecars_and_deliveries(
     trunc = False
     obs = skipped = inacc = 0
     results: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+
+    delivery_pins = cfg.native_delivery_receipts
+    if not isinstance(delivery_pins, dict):
+        reasons.append("invalid native_delivery_receipts event-to-digest mapping")
+        delivery_pins = {}
+    oversized_pins = len(delivery_pins) > 1024
+    if oversized_pins:
+        reasons.append("native_delivery_receipts mapping exceeds 1024 events")
+    elif any(
+        not isinstance(key, str) or not _UUID_RE.fullmatch(key)
+        or not isinstance(value, str) or not _HEX64_RE.fullmatch(value)
+        for key, value in delivery_pins.items()
+    ):
+        reasons.append("invalid native_delivery_receipts event-to-digest mapping")
 
     delivery_by_key: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
     if cfg.native_delivery_dir and cfg.native_delivery_dir.exists():
@@ -450,11 +480,23 @@ def _scan_native_sidecars_and_deliveries(
                 or nd.get("fixture") is not False
             ):
                 continue
-            if not cfg.native_delivery_receipt_sha256:
-                reasons.append("native_delivery_receipt_sha256 pin missing; cannot qualify receipt as VERIFIED")
+            event_id = nd.get("event_id")
+            scoped_pin = isinstance(event_id, str) and event_id in delivery_pins
+            if scoped_pin and oversized_pins:
+                # Keep key ownership even for an invalid scope: never fall back
+                # from an explicit event pin to the independent legacy pin.
+                continue
+            expected_pin = (delivery_pins[event_id]
+                            if scoped_pin
+                            else cfg.native_delivery_receipt_sha256)
+            if not expected_pin:
+                reasons.append("native delivery receipt pin missing; cannot qualify receipt as VERIFIED")
+                continue
+            if not isinstance(expected_pin, str) or not _HEX64_RE.fullmatch(expected_pin):
+                reasons.append(f"invalid native delivery receipt pin: {dp.name}")
                 continue
             nd_sha = hashlib.sha256(nd_raw).hexdigest()
-            if nd_sha != cfg.native_delivery_receipt_sha256:
+            if nd_sha != expected_pin.lower():
                 reasons.append(f"native-delivery sha mismatch: {dp.name}")
                 continue
             nb = nd.get("binding") if isinstance(nd.get("binding"), dict) else {}
@@ -580,6 +622,7 @@ def project_native_sessions_to_ecc_db(cfg: CollectorConfig) -> int:
             binding = sc["binding"]
             ext_task = binding.get("task_id")
             t_domain = "linear-infrastructure" if ext_task == "WOR-256" else "unknown"
+            revision_scope = _native_revision_scope(binding)
             parsed_usage = _validate_usage(sc.get("observed_usage"))
             if parsed_usage is not None:
                 tot_tok, _, _, out_tok = parsed_usage
@@ -599,7 +642,8 @@ def project_native_sessions_to_ecc_db(cfg: CollectorConfig) -> int:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     sid,
-                    f"{ext_task} [{t_domain} | canonical_vio_task=null | codex-rollout-adapter]",
+                    f"{ext_task} [{t_domain} | canonical_vio_task=null | revision_scope={revision_scope}"
+                    " | tested_sha=unknown | codex-rollout-adapter]",
                     "K0stIa/srif_vio",
                     t_domain,
                     "codex-rollout-adapter",
@@ -2202,6 +2246,9 @@ def collect_snapshot(
         if t_domain:
             note_parts.append(f"domain={t_domain}")
         note_parts.append("canonical_vio_task_id=null")
+        revision_scope = _native_revision_scope(binding)
+        note_parts.append(f"revision_scope={revision_scope}")
+        note_parts.append("tested_sha=unknown")
         note_parts.append(f"usage={usage_str}")
         note_parts.append("aggregate_turn_not_provider_request")
         note_parts.append(f"observed_tools={tools_obs}")
@@ -2218,7 +2265,7 @@ def collect_snapshot(
             repository=repo_name,
             task_id=None,
             worktree=binding.get("repo_root"),
-            sha=cand_sha,
+            sha=cand_sha if revision_scope == "invocation_pre_post_head" else None,
             linked=False,
             execution=ExecutionStatus.COMPLETED,
             provenance=Provenance.VERIFIED if d_match else Provenance.UNVERIFIED,
@@ -2229,6 +2276,20 @@ def collect_snapshot(
             ),
             link_reason="no inferred canonical VIO task join",
             note="; ".join(note_parts),
+            run_id=str(binding["run_id"]),
+            base_sha=cand_sha if revision_scope == "session_initial_revision" else None,
+            source_observation={
+                "revision_basis": (binding.get("revision_basis") if binding.get("revision_basis")
+                                   in ("native_git_metadata", "pre_post_run_receipt") else None),
+                "revision_scope": revision_scope,
+                "observed_revision_sha": cand_sha,
+                "tested_sha": None,
+                "delivery_verified": d_match is not None,
+                "source_session_id": sid,
+                "turn_id": turn_id,
+                "event_id": sc["event_id"],
+                "native_usage": _native_usage_metadata(sc.get("observed_usage")),
+            },
         )
         native_handled += 1
 

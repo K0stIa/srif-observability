@@ -55,6 +55,7 @@ def main() -> int:
         c000_receipt_sha256=raw_cfg.get("c000_receipt_sha256"),
         fleet_runtime_receipt_sha256=raw_cfg.get("fleet_runtime_receipt_sha256"),
         native_delivery_receipt_sha256=raw_cfg.get("native_delivery_receipt_sha256"),
+        native_delivery_receipts=raw_cfg.get("native_delivery_receipts", {}),
         github_history_projection_path=Path(raw_cfg["github_history_projection_path"]) if raw_cfg.get("github_history_projection_path") else None,
         github_history_capture_path=Path(raw_cfg["github_history_capture_path"]) if raw_cfg.get("github_history_capture_path") else None,
         github_history_projection_sha256=raw_cfg.get("github_history_projection_sha256"),

@@ -67,12 +67,20 @@ def sandbox_command(command, *, folder, root, config, runtime, clients, codex, a
     return [*argv, "--chdir", str(root), "--", *command]
 
 
-def lane_command(command, root, config, runtime, output, env):
+def start_supervisor(supervisor, sandbox, **options):
+    caller = os.pidfd_open(os.getpid())
+    try:
+        return subprocess.Popen([*supervisor, str(caller), *sandbox], pass_fds=(caller,), **options)
+    finally:
+        os.close(caller)
+
+
+def start_lane(command, root, config, runtime, output, env, **options):
     sandbox = sandbox_command(
         command, folder=Path(env["SB_INFRA_LANE"]), root=root, config=config, runtime=runtime,
         clients=Path(env["PATH"].split(":")[0]), codex=Path(env["SB_INFRA_CODEX"]),
         auth=Path(env["SB_INFRA_CODEX_AUTH"]), output=output, env=env)
-    return ["/usr/bin/python3", "-IB", str(runtime / "lane_network.py"), *sandbox]
+    return start_supervisor(["/usr/bin/python3", "-IB", str(runtime / "lane_network.py")], sandbox, **options)
 
 
 def read_result(path):

@@ -26,12 +26,11 @@ def scoped_lane(text):
 
     replace("os.chdir(root)\n", """os.chdir(root)
 sys.path.insert(0, str(script_path.parent.parent))
-from lane_exec import LANE_STATE, lane_command, read_result
+from lane_exec import LANE_STATE, read_result, start_lane
 from qa_transfer import lane_transfer
 """)
-    replace("child = subprocess.Popen(command, stdin=", """command = lane_command(command, root, config_path, script_path.parent.parent,
-                               Path(temporary), os.environ)
-        child = subprocess.Popen(command, stdin=""")
+    replace("child = subprocess.Popen(command, stdin=", """child = start_lane(command, root, config_path, script_path.parent.parent,
+                           Path(temporary), os.environ, stdin=""")
     replace("json.loads(output.read_text())", "read_result(output)")
     replace("move = subprocess.run([sys.executable, str(script_path.with_name('super-board-qa-return.py'))",
             "move = lane_transfer([sys.executable, str(script_path.with_name('super-board-qa-return.py'))")

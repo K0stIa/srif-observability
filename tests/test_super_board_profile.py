@@ -1,13 +1,15 @@
 import importlib.util
 import json
 import os
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import time
 from hashlib import sha256
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +22,7 @@ sys.path.insert(0, str(OPS))
 import dispatch
 import install
 import lane_exec
+import lane_network
 import qa_transfer
 sys.path.remove(str(OPS))
 
@@ -424,6 +427,38 @@ class LifecycleTest(TestCase):
 
 
 class HostBoundaryTest(TestCase):
+    def test_6a44_relay_is_dropped_before_the_https_allow(self):
+        _, rules = lane_network.network_settings([{"addr_info": [{"local": "127.0.0.1"}]}])
+        drop, = (line for line in rules.splitlines() if "ip daddr" in line and line.endswith(" drop"))
+        self.assertIn("192.88.99.2/32", drop)
+        self.assertLess(rules.index(drop), rules.index("tcp dport 443 accept"))
+
+    def test_gate_uses_python_visible_inside_the_sandbox(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            helper = path / "slirp"
+            helper.write_text(READY_SLIRP)
+            helper.chmod(0o700)
+            host_python = path / "host-python3"
+            host_python.symlink_to(sys.executable)
+            result = self.network_control(path, helper, 'print("candidate released")', interpreter=str(host_python))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "candidate released\n")
+
+    def test_supervisor_rejects_a_pidfd_for_a_different_process(self):
+        with subprocess.Popen(["/usr/bin/sleep", "30"]) as unrelated:
+            caller = os.pidfd_open(unrelated.pid)
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-IB", str(OPS / "lane_network.py"), str(caller),
+                     "/usr/bin/false", "--", "/usr/bin/true"],
+                    pass_fds=(caller,), capture_output=True, text=True, timeout=3)
+            finally:
+                os.close(caller)
+                unrelated.terminate()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("does not match the supervisor parent", result.stderr)
+
     def test_network_gate_holds_before_candidate_exec_when_helper_closes(self):
         for helper_code in ("exit 0", "exec sleep 30"):
             with self.subTest(helper_code=helper_code), TemporaryDirectory() as directory:
@@ -502,7 +537,8 @@ Path({str(path / "helper-stopped")!r}).touch()
 """)
             helper.chmod(0o700)
             argv = self.network_control_command(path, helper, "raise AssertionError('candidate started')")
-            with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as supervisor:
+            with lane_exec.start_supervisor(*argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            text=True) as supervisor:
                 try:
                     deadline = time.monotonic() + 3
                     while not (path / "helper-started").exists() and time.monotonic() < deadline:
@@ -515,11 +551,83 @@ Path({str(path / "helper-stopped")!r}).touch()
             self.assertNotIn("candidate started", stderr)
             self.assertTrue((path / "helper-stopped").exists())
 
-    def network_control(self, folder, helper, script):
-        return subprocess.run(self.network_control_command(folder, helper, script),
-                              capture_output=True, text=True, timeout=7)
+    def test_native_owner_sigkill_reaps_the_helper_and_candidate(self):
+        for released in (False, True):
+            with self.subTest(released=released), TemporaryDirectory() as directory:
+                path = Path(directory)
+                helper = path / "slirp"
+                helper.write_text(READY_SLIRP[:READY_SLIRP.index("os.write")] + f"""
+from pathlib import Path
+Path({str(path / "helper-started")!r}).touch()
+assert not any("pidfd" in os.readlink(fd) for fd in Path("/proc/self/fd").iterdir() if fd.is_symlink())
+if {released!r}:
+    os.write(ready, b"1")
+    os.close(ready)
+select.select([stop], [], [])
+Path({str(path / "helper-stopped")!r}).touch()
+""")
+                helper.chmod(0o700)
+                argv = self.network_control_command(path, helper, """
+from pathlib import Path
+import os
+import subprocess
+import time
+assert not any("pidfd" in os.readlink(fd) for fd in Path("/proc/self/fd").iterdir() if fd.is_symlink())
+Path("candidate-started").touch()
+subprocess.Popen(["/bin/sh", "-c", "touch descendant-started; sleep 1; touch survived"],
+                 start_new_session=True)
+time.sleep(30)
+""")
+                native = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from lane_exec import start_supervisor
+child = start_supervisor(*json.loads(sys.argv[3]))
+pid_file = Path(sys.argv[2])
+temporary = pid_file.with_suffix(".tmp")
+temporary.write_text(str(child.pid))
+temporary.replace(pid_file)
+raise SystemExit(child.wait())
+"""
+                with subprocess.Popen([sys.executable, "-IB", "-c", native, str(OPS), str(path / "supervisor"),
+                                       json.dumps(argv)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
+                    deadline = time.monotonic() + 3
+                    witness = path / ("repo/descendant-started" if released else "helper-started")
+                    pid_file = path / "supervisor"
+                    while (not witness.exists() or not pid_file.exists()) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    try:
+                        self.assertTrue(witness.exists() and pid_file.exists())
+                        pidfd = os.pidfd_open(int(pid_file.read_text()))
+                        try:
+                            owner.kill()
+                            _, stderr = owner.communicate(timeout=1.5)
+                            self.assertEqual(select.select([pidfd], [], [], 1.5)[0], [pidfd])
+                        finally:
+                            with suppress(ProcessLookupError):
+                                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                            os.close(pidfd)
+                    finally:
+                        owner.kill()
+                self.assertEqual(owner.returncode, -signal.SIGKILL)
+                self.assertIn("native lane owner exited", stderr)
+                self.assertTrue((path / "helper-stopped").exists())
+                self.assertEqual((path / "repo/candidate-started").exists(), released)
+                self.assertFalse((path / "repo/survived").exists())
 
-    def network_control_command(self, folder, helper, script):
+    def network_control(self, folder, helper, script, *, interpreter=sys.executable):
+        argv = self.network_control_command(folder, helper, script, interpreter=interpreter)
+        with lane_exec.start_supervisor(*argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=7)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+        return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+    def network_control_command(self, folder, helper, script, *, interpreter=sys.executable):
         for name in ("repo", "home", "state", "clients", "codex", "output"):
             (folder / name).mkdir()
         for name in ("profile.json", "auth.json"):
@@ -532,7 +640,7 @@ Path({str(path / "helper-stopped")!r}).touch()
                                          env=env)
         runner = ("import sys; sys.path.insert(0, sys.argv[1]); import lane_network as network; "
                   "network.SLIRP = sys.argv[2]; network.SETUP_TIMEOUT = 2; network.main(sys.argv[3:])")
-        return [sys.executable, "-IB", "-c", runner, str(OPS), str(helper), *argv]
+        return [interpreter, "-IB", "-c", runner, str(OPS), str(helper)], argv
 
     def test_transport_pins_reject_changed_git_or_unlisted_path_entries(self):
         with TemporaryDirectory() as directory:

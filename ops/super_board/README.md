@@ -13,9 +13,11 @@ OpenHands review and human merge approval are required.
 
 Run from the reviewed onboarding worktree on minis. The native VIO checkout
 is at `02e6264aa99abbbfb34422c984665b7c67a06737`. The installed toolkit files
-include untracked files. `native-files.json` pins the actual bytes and mode
-of each source file. The pstack skills came from
-`5573a13cdde25c3aed1801699c0b2c3b94157a38`.
+include untracked files. `native-files.json` pins the bytes and mode of
+59 native source files. The installer verifies all of them before it
+generates the scoped lane adapter, relocates the stock `gh` with its
+original bytes and mode, and adds the profile's runtime files. The pstack
+skills came from `5573a13cdde25c3aed1801699c0b2c3b94157a38`.
 
 ```bash
 native=/home/kos/workspace/catkin_ws_slam/worktrees/srif_vio_project_2/.claude
@@ -72,6 +74,9 @@ ports and public IPv4 HTTPS. It denies the host's IPv4 addresses as observed
 at launch, private and reserved ranges, and external IPv6. Slirp disables
 the host loopback and DNS aliases. The candidate can use its own loopback.
 The launcher holds before candidate execution if isolation setup fails.
+The native lane owner opens a Linux pidfd for itself. The supervisor
+checks the owner's identity and keeps the network helper and candidate
+bound to its lifetime during setup and execution.
 Verify the live network boundary and authenticated Codex egress on minis
 before activation.
 
@@ -89,6 +94,11 @@ The existing Canvas publisher context authenticated as `c0de-b0tik` with
 OAuth scope `repo`. It reported `push=false` and GitHub rejected the Project 5
 query with `INSUFFICIENT_SCOPES` for `read:project`. This context cannot
 qualify the native QA role.
+
+The existing native QA CLI also authenticates as `c0de-b0tik` and already
+has `read:project`. Its target repository reported `push=false` and private
+Project 5 returned `NOT_FOUND`. Native QA qualification requires access
+to those resources.
 
 After independent review and service qualification, bind the reviewed
 profile, runtime, live source, and executable hashes using

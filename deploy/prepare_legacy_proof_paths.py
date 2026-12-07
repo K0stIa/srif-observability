@@ -113,6 +113,8 @@ def prepare(source, output_dir):
         for name, body, _ in artifacts:
             if read_regular(output_fd, name)[0] != body:
                 raise ValueError("staged artifact changed during preparation")
+        for path, fd in zip(paths, parents):
+            verify_parent(path, fd)
         return {"changed": changed, **record}
 
 

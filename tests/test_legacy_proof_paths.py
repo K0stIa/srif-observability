@@ -315,6 +315,36 @@ class LegacyProofPathsTests(unittest.TestCase):
         self.assertEqual((output / prep.RECEIPT_NAME).read_bytes(), b"different winner")
         self.assertEqual(source.read_bytes(), SYNTHETIC_SOURCE)
 
+    def test_late_parent_substitution_cannot_report_success(self):
+        resolver_body = (DEPLOY / prep.RESOLVER_NAME).read_bytes()
+        read_regular = prep.read_regular
+        for victim in ("source", "resolver", "output"):
+            with self.subTest(victim=victim):
+                case = self.root / ("late-" + victim)
+                directories = {name: case / name for name in ("source", "resolver", "output")}
+                for directory in directories.values():
+                    directory.mkdir(parents=True)
+                source = directories["source"] / "original-queue.py"
+                source.write_bytes(SYNTHETIC_SOURCE)
+                (directories["resolver"] / prep.RESOLVER_NAME).write_bytes(resolver_body)
+                detached = case / "detached"
+
+                def substitute_after_read(fd, name):
+                    result = read_regular(fd, name)
+                    if name == prep.RECEIPT_NAME:
+                        directories[victim].rename(detached)
+                        directories[victim].mkdir()
+                    return result
+
+                with patch.object(prep, "SOURCE_SHA256", SYNTHETIC_SHA256), \
+                        patch.object(prep, "__file__", str(directories["resolver"] / "prepare.py")), \
+                        patch.object(prep, "read_regular", substitute_after_read), \
+                        self.assertRaisesRegex(ValueError, "parent directory changed"):
+                    prep.prepare(source, directories["output"])
+                original = detached / source.name if victim == "source" else source
+                self.assertEqual(original.read_bytes(), SYNTHETIC_SOURCE)
+                self.assertEqual(list(directories[victim].iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,11 +5,13 @@ import hashlib
 import importlib.util
 import json
 import os
+import select
 import subprocess
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import textwrap
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -348,6 +350,120 @@ class ProcessCaptureTests(unittest.TestCase):
         self.assertEqual([x["pid"] for x in c.ancestry(table, 3, 1)], [1, 2, 3])
         table[2]["ppid"] = 3
         self.assertIsNone(c.ancestry(table, 3, 1))
+
+    def test_process_tree_unions_threads_skips_disappeared_and_rechecks_ppid(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for pid, tid, children in ((101, 101, ""), (101, 102, "202 202 999"),
+                                       (101, 103, "202"), (202, 202, "303"), (303, 303, "")):
+                folder = root / str(pid) / "task" / str(tid)
+                folder.mkdir(parents=True)
+                (folder / "children").write_text(children)
+            (root / "101/task/104").mkdir()  # Thread disappears before its child file is read.
+            table = {101: {"pid": 101, "ppid": 100, "start_ticks": 10},
+                     202: {"pid": 202, "ppid": 101, "start_ticks": 20},
+                     303: {"pid": 303, "ppid": 202, "start_ticks": 30},
+                     999: {"pid": 999, "ppid": 888, "start_ticks": 40}}
+            scanned = []
+            original_scandir = os.scandir
+            def scan(path):
+                self.assertEqual(path.parent.parent, Path("/proc"))
+                self.assertEqual(path.name, "task")
+                scanned.append(int(path.parent.name))
+                return original_scandir(root / path.parent.name / "task")
+            with (patch.object(c.os, "scandir", side_effect=scan),
+                  patch.object(c, "proc", side_effect=table.__getitem__) as process):
+                found = c.process_tree(101, 10)
+            self.assertEqual(set(found), {101, 202, 303})
+            self.assertEqual(set(scanned), {101, 202, 303})
+            self.assertEqual([call.args[0] for call in process.call_args_list].count(202), 1)
+            with patch.object(c, "proc", return_value=table[101]):
+                with self.assertRaisesRegex(ValueError, "dispatcher PID was reused"):
+                    c.process_tree(101, 11)
+
+    def test_process_tree_thread_and_child_bounds_and_invalid_kernel_ids(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for tid in (101, 102):
+                (root / str(tid)).mkdir()
+                (root / str(tid) / "children").write_text("")
+            original_scandir = os.scandir
+            def scan(_):
+                return original_scandir(root)
+            table = {101: {"pid": 101, "ppid": 100, "start_ticks": 10},
+                     202: {"pid": 202, "ppid": 101, "start_ticks": 20},
+                     203: {"pid": 203, "ppid": 101, "start_ticks": 21}}
+            with (patch.object(c.os, "scandir", side_effect=scan),
+                  patch.object(c, "proc", side_effect=table.__getitem__)):
+                with patch.object(c, "MAX_THREADS", 1):
+                    with self.assertRaisesRegex(ValueError, "thread count exceeds"):
+                        c.process_tree(101, 10)
+                (root / "102/children").write_text("202 invalid")
+                with self.assertRaisesRegex(ValueError, "invalid kernel child identity"):
+                    c.process_tree(101, 10)
+                (root / "102/children").write_text("202 203")
+                with patch.object(c, "MAX_CHILDREN_BYTES", 3):
+                    with self.assertRaisesRegex(ValueError, "thread children exceed"):
+                        c.process_tree(101, 10)
+                with patch.object(c, "MAX_PROCESSES", 1):
+                    with self.assertRaisesRegex(ValueError, "process children exceed"):
+                        c.process_tree(101, 10)
+                with patch.object(c, "MAX_PROCESSES", 2):
+                    with self.assertRaisesRegex(ValueError, "process tree exceeds"):
+                        c.process_tree(101, 10)
+                (root / "102/children").write_text("")
+                (root / "not-a-tid").mkdir()
+                with self.assertRaisesRegex(ValueError, "invalid kernel thread identity"):
+                    c.process_tree(101, 10)
+
+    def test_real_process_spawned_by_non_main_thread_is_discovered(self):
+        children = Path("/proc") / str(os.getpid()) / "task" / str(os.getpid()) / "children"
+        if not children.exists():
+            self.skipTest("kernel /proc task children files unavailable; run on the Linux deployment host")
+        program = textwrap.dedent('''
+            import json, queue, subprocess, sys, threading
+            ready = queue.Queue()
+            release = threading.Event()
+            def spawn():
+                child = subprocess.Popen(
+                    [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                ready.put({"thread": threading.get_native_id(), "child": child.pid})
+                try:
+                    release.wait()
+                finally:
+                    child.stdin.close()
+                    child.wait(timeout=5)
+            worker = threading.Thread(target=spawn)
+            worker.start()
+            print(json.dumps(ready.get(timeout=5)), flush=True)
+            try:
+                sys.stdin.buffer.readline()
+            finally:
+                release.set()
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    raise RuntimeError("synthetic spawn thread did not stop")
+        ''')
+        with subprocess.Popen([sys.executable, "-c", program], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                readable, _, _ = select.select([process.stdout], [], [], 10)
+                self.assertTrue(readable, "synthetic threaded parent did not become ready")
+                ready = json.loads(process.stdout.readline())
+                self.assertNotEqual(ready["thread"], process.pid)
+                task = Path("/proc") / str(process.pid) / "task"
+                leader_children = (task / str(process.pid) / "children").read_text().split()
+                thread_children = (task / str(ready["thread"]) / "children").read_text().split()
+                self.assertNotIn(str(ready["child"]), leader_children)
+                self.assertIn(str(ready["child"]), thread_children)
+                first = c.proc(process.pid)
+                found = c.process_tree(process.pid, first["start_ticks"])
+                self.assertIn(ready["child"], found)
+                self.assertEqual(found[ready["child"]]["ppid"], process.pid)
+            finally:
+                _, stderr = process.communicate("\n", timeout=10)
+            self.assertEqual(process.returncode, 0, stderr)
 
     def test_selected_wave_reads_exact_cards_and_pinned_script(self):
         with tempfile.TemporaryDirectory() as td:

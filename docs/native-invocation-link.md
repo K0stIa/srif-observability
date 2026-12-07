@@ -44,6 +44,14 @@ infer Build, QA, admission or review roles. The initial Git SHA remains
 distinct from the code later produced or tested. No mathematical, numerical,
 trajectory or task-completion verdict is created.
 
+Linux lists a child under the thread that spawned it. Discovery therefore reads
+the `children` files of every observed thread of each already-qualified process,
+deduplicates their child PIDs and verifies each child's PPID against the process
+leader. It does not scan unrelated `/proc` processes. The bounds are 512 threads
+per process, 64 KiB per thread's child list, 512 distinct child PIDs per process
+and 512 processes in the invocation tree. Disappearing threads are skipped
+individually; the existing ancestry and PID/start-time checks still apply.
+
 ## Explicit launch
 
 Complete the single-owner cutover first. Use the existing service user's

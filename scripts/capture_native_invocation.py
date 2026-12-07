@@ -8,6 +8,7 @@ uses a Codex banner, or derives task identity from a matching path or clock.
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,9 @@ from srif_obs.native_invocation import (
 )
 
 WAVE = ".claude/bin/super-board-codex-wave.sh"
+MAX_PROCESSES = 512
+MAX_THREADS = 512
+MAX_CHILDREN_BYTES = 65536
 
 
 def now():
@@ -101,15 +105,29 @@ def process_tree(root_pid, root_ticks):
     while stack:
         pid = stack.pop()
         try:
-            children = (Path("/proc") / str(pid) / "task" / str(pid) / "children").read_text().split()
+            with os.scandir(Path("/proc") / str(pid) / "task") as entries:
+                threads = list(itertools.islice(entries, MAX_THREADS + 1))
         except (OSError, ValueError):
             continue
-        for value in children:
-            require(value.isdecimal(), "invalid kernel child identity")
-            child_pid = int(value)
+        require(len(threads) <= MAX_THREADS, "process thread count exceeds observation bound")
+        children = set()
+        for thread in threads:
+            require(thread.name.isdecimal(), "invalid kernel thread identity")
+            try:
+                # Linux records children on the spawning thread, not only its leader.
+                with (Path(thread.path) / "children").open(encoding="ascii") as stream:
+                    raw = stream.read(MAX_CHILDREN_BYTES + 1)
+            except (OSError, ValueError):
+                continue  # A thread can exit while another remains observable.
+            require(len(raw) <= MAX_CHILDREN_BYTES, "thread children exceed observation bound")
+            for value in raw.split():
+                require(value.isdecimal(), "invalid kernel child identity")
+                children.add(int(value))
+                require(len(children) <= MAX_PROCESSES, "process children exceed observation bound")
+        for child_pid in sorted(children):
             if child_pid in found:
                 continue
-            require(len(found) < 512, "dispatcher process tree exceeds observation bound")
+            require(len(found) < MAX_PROCESSES, "dispatcher process tree exceeds observation bound")
             try:
                 child = proc(child_pid)
             except (OSError, ValueError, UnicodeError):

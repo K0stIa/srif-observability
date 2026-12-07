@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll the SRIF observability Super Board card
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

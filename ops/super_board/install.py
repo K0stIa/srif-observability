@@ -1,22 +1,19 @@
 """Install an inactive, verified Super Board profile from the native minis toolkit."""
 import argparse
 from hashlib import sha256
+import fcntl
 import json
+import os
 from pathlib import Path
 import shutil
-import stat
 import tempfile
 
+from launch import fingerprint, verify_runtime
+from qa_transfer import atomic_write
+
 SOURCE = Path(__file__).resolve().parent
-FILES = ("dispatch.py", "qa_transfer.py", "scope.json")
+FILES = ("dispatch.py", "launch.py", "lane_exec.py", "qa_transfer.py", "native_evidence.py", "scope.json")
 SLUG = "srif-observability"
-
-
-def fingerprint(path):
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f"expected a regular file at {path}")
-    return {"sha256": sha256(path.read_bytes()).hexdigest(),
-            "mode": stat.S_IMODE(path.stat().st_mode)}
 
 
 def scoped_lane(text):
@@ -28,46 +25,27 @@ def scoped_lane(text):
 
     replace("os.chdir(root)\n", """os.chdir(root)
 sys.path.insert(0, str(script_path.parent.parent))
+from lane_exec import lane_command, read_result
 from qa_transfer import lane_transfer
 """)
-    replace("child = subprocess.Popen(command, stdin=", """child_env = {key: value for key, value in os.environ.items()
-                     if not key.startswith('SB_INFRA_')}
-        child = subprocess.Popen(command, env=child_env, stdin=""")
+    replace("child = subprocess.Popen(command, stdin=", """command = lane_command(command, root, config_path, script_path.parent.parent,
+                               Path(temporary), os.environ)
+        child = subprocess.Popen(command, stdin=""")
+    replace("json.loads(output.read_text())", "read_result(output)")
     replace("move = subprocess.run([sys.executable, str(script_path.with_name('super-board-qa-return.py'))",
             "move = lane_transfer([sys.executable, str(script_path.with_name('super-board-qa-return.py'))")
     replace("transfer = subprocess.run([sys.executable, str(script_path.with_name('super-board-qa-advance.py'))",
             "transfer = lane_transfer([sys.executable, str(script_path.with_name('super-board-qa-advance.py'))")
-    replace("],\n                stdout=sys.stderr)", "], parsed, card, stdout=sys.stderr)", 1)
-    replace("receipt['handoff_id']], stdout=sys.stderr)",
-            "receipt['handoff_id']], parsed, card, stdout=sys.stderr)")
-    replace("counts = {key:", """if 'SB_INFRA_PROFILE' in os.environ:
-    runtime = script_path.parent.parent
-    prompt = prompt.replace('.claude/bin/', str(runtime / 'bin') + '/')
-    prompt = prompt.replace('.claude/skills/', str(runtime / 'skills') + '/')
+    replace("],\n                stdout=sys.stderr)", "], parsed, card)", 1)
+    replace("receipt['handoff_id']], stdout=sys.stderr)", "receipt['handoff_id']], parsed, card)")
+    replace("counts = {key:", """runtime = script_path.parent.parent
+prompt = prompt.replace('.claude/bin/', str(runtime / 'bin') + '/')
+prompt = prompt.replace('.claude/skills/', str(runtime / 'skills') + '/')
+if args.lane == 'qa':
+    prompt = prompt.replace('<unique-test-run-id>', card['qa_run_id'])
 
 counts = {key:""")
-    replace("    grants = '{'", """    if 'SB_INFRA_PROFILE' in os.environ:
-        filesystem[str(Path(os.environ['SB_CARD_CACHE_DIR']).parent)] = 'write'
-        filesystem[str((root / '.claude/super-board/inflight').resolve())] = 'write'
-    grants = '{'""")
     return text
-
-
-def verify_runtime(runtime, digest):
-    if runtime.resolve() != runtime:
-        raise ValueError("runtime directory must not be a symlink")
-    manifest = runtime / "manifest.json"
-    if fingerprint(manifest)["sha256"] != digest:
-        raise ValueError("installed runtime manifest digest changed")
-    for name, pinned in json.loads(manifest.read_text())["files"].items():
-        path = runtime / name
-        if path.resolve() != path or fingerprint(path) != pinned:
-            raise ValueError(f"installed runtime file changed: {name}")
-    manifest_paths = set(json.loads(manifest.read_text())["files"])
-    installed_paths = {str(path.relative_to(runtime)) for path in runtime.rglob("*")
-                       if path.is_file() or path.is_symlink()}
-    if installed_paths != manifest_paths | {"manifest.json"}:
-        raise ValueError("unexpected file in installed runtime")
 
 
 def json_bytes(value):
@@ -83,8 +61,7 @@ def install(native, releases):
             src = native / name
             if src.resolve() != src or fingerprint(src) != expected:
                 raise ValueError(f"native toolkit pin mismatch: {name}")
-            # Native hardened reads fall back to PATH when no sibling gh exists.
-            # The bundled binary is still pinned and used for the board probe.
+            # The native reader prefers a sibling gh to the role client's PATH.
             dest = stage / ("github/gh" if name == "bin/gh" else name)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
@@ -94,8 +71,6 @@ def install(native, releases):
         for name in FILES:
             shutil.copy2(SOURCE / name, stage / name)
             runtime_files[name] = fingerprint(stage / name)
-        shutil.copy2(Path(__file__), stage / "install.py")
-        runtime_files["install.py"] = fingerprint(stage / "install.py")
         manifest = json_bytes({
             "source_manifest_sha256": pinned["source_manifest_sha256"],
             "files": runtime_files,
@@ -131,25 +106,44 @@ def main():
         if directory.resolve() != directory:
             raise ValueError(f"expected dedicated, canonical directory: {directory}")
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    release, digest = install(args.native.absolute(), releases)
-    profile = config / "profile.json"
-    inactive_file(profile, (SOURCE / "profile.json").read_bytes())
+    with (state / "dispatch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        activation = config / "activation.json"
+        if activation.exists() or activation.is_symlink():
+            raise ValueError("active installation cannot be rebound")
+        if args.replace_inactive:
+            pending = (state / "native/codex-wave.pid", state / "native/inflight/workflow-wave.lock")
+            if any(path.exists() or path.is_symlink() for path in pending):
+                raise ValueError("native wave requires reconciliation before rebinding")
+            journals = [*state.glob("issue-*/run-*/attempt.json"), *state.glob("issue-*/admission.json")]
+            if any(json.loads(path.read_text())["phase"] not in {"settled", "confirmed"} for path in journals):
+                raise ValueError("unfinished dispatch journal requires recovery before rebinding")
+        bind_inactive(config, releases, state, args.native.absolute(), args.replace_inactive)
+
+
+def bind_inactive(config, releases, state, native, replace):
     binding = config / "binding.json"
+    profile = (SOURCE / "profile.json").read_bytes()
+    launcher = (SOURCE / "launch.py").read_bytes()
+    for name in ("profile.json", "binding.json", "launch", "git-excludes"):
+        if (config / name).is_symlink():
+            raise ValueError(f"refusing redirected config {name}")
+    inactive_file(config / "git-excludes", b"/.claude/\n")
+    release, digest = install(native, releases)
     content = json_bytes({
-        "profile_sha256": fingerprint(profile)["sha256"], "runtime": str(release),
+        "profile_sha256": sha256(profile).hexdigest(), "runtime": str(release),
         "runtime_sha256": digest, "state": str(state),
     })
-    if args.replace_inactive:
-        if (config / "activation.json").exists() or binding.is_symlink():
-            raise ValueError("active or redirected config cannot be rebound")
-        with tempfile.NamedTemporaryFile(dir=config, delete=False) as stream:
-            stream.write(content)
-        Path(stream.name).replace(binding)
-    else:
-        inactive_file(binding, content)
-    inactive_file(config / "git-excludes", b"/.claude/\n")
+    for path, data, mode in ((config / "profile.json", profile, 0o600),
+                             (config / "launch", launcher, 0o700), (binding, content, 0o600)):
+        if replace:
+            atomic_write(path, data, mode)
+        else:
+            inactive_file(path, data)
+            path.chmod(mode)
     print(json.dumps({"runtime": str(release), "manifest_sha256": digest, "binding": str(binding)}))
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     main()

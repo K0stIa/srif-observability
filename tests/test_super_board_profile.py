@@ -4,6 +4,8 @@ import os
 import shutil
 import subprocess
 import sys
+from hashlib import sha256
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,12 +17,19 @@ OPS = Path(__file__).resolve().parents[1] / "ops/super_board"
 sys.path.insert(0, str(OPS))
 import dispatch
 import install
+import lane_exec
 import qa_transfer
 sys.path.remove(str(OPS))
 
 SCOPE = json.loads((OPS / "scope.json").read_text())
 BASE, HEAD, TREE = "a" * 40, "b" * 40, "c" * 40
-CARD = dict(number=11, status="QA", lane="qa", base_sha=BASE, head_sha=HEAD, pr_number=100)
+SOURCE = {"base_sha": BASE, "tree_sha": TREE}
+CARD = dict(number=11, status="QA", lane="qa", base_sha=BASE, head_sha=HEAD, head_tree=TREE,
+            pr_number=100, rebuild_round=None)
+REVIEW = dict(CARD, status="Review", lane="review", handoff_id="handoff", review_id=23,
+              review_lane="standard")
+LANES = {"clients": {"qa": Path("/clients/qa"), "review": Path("/clients/reviewer")},
+         "codex": Path("/codex"), "auth": Path("/auth.json")}
 QA_RETURN = dict(status="bounced", column="QA", qaReceipt=None, qaReturn={
     "pr_number": 100, "base_sha": BASE, "head_sha": HEAD, "round": "loop:rebuild-1",
     "issue_comment": 801, "pr_comment": 802,
@@ -50,7 +59,7 @@ class DispatchTest(TestCase):
             env = dispatch.board_env(Path("/trusted"), Path("/infra-state"), SCOPE["repository"])
         self.assertEqual(env["GH_HOST"], "github.com")
         self.assertEqual(env["PATH"].split(":")[0], "/trusted")
-        self.assertEqual(env["SB_GITHUB_HALT_FILE"], "/infra-state/native/worker/github-halt.json")
+        self.assertEqual(env["SB_GITHUB_HALT_FILE"], "/infra-state/github-halt.json")
         self.assertNotIn("foreign", env.values())
 
     def test_wrong_numeric_actor_rejected_before_repository_requests(self):
@@ -60,27 +69,19 @@ class DispatchTest(TestCase):
             dispatch.board_identity(board, SCOPE)
         board.read.assert_called_once_with("user")
 
-    def test_qa_bounce_routes_through_board_client(self):
+    def test_qa_adapter_leaves_receipt_for_board_dispatcher(self):
         command = qa_transfer.transfer_command(OPS / "bin", Path("/profile.json"), 11, QA_RETURN, CARD)
         self.assertEqual(Path(command[1]).name, "super-board-qa-return.py")
         with TemporaryDirectory() as directory:
             journal = Path(directory) / "qa.json"
-            env = {"PATH": "/qa", "SB_INFRA_BOARD_PATH": "/board", "SB_INFRA_TRANSFER": str(journal)}
-            actor = SimpleNamespace(stdout=json.dumps({"login": "K0stIa", "id": 1167576}))
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch(
-                "qa_transfer.subprocess.run", side_effect=[actor, SimpleNamespace(returncode=0)]
-            ) as run:
-                self.assertEqual(qa_transfer.lane_transfer(command, QA_RETURN, CARD, None).returncode, 0)
+            env = {"SB_INFRA_TRANSFER": str(journal)}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("builtins.print") as output:
+                with self.assertRaises(SystemExit) as exit:
+                    qa_transfer.lane_transfer(command, QA_RETURN, CARD)
+            self.assertEqual(exit.exception.code, 0)
             self.assertEqual(json.loads(journal.read_text()), QA_RETURN)
-            self.assertEqual(run.call_args_list[0].args[0], ["gh", "api", "user"])
-            self.assertEqual(run.call_args_list[1].kwargs["env"]["PATH"], "/board")
-            self.assertEqual(run.call_args_list[1].args[0], command)
-            wrong = SimpleNamespace(stdout=json.dumps({"login": "c0de-b0tik", "id": 358874608}))
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch(
-                "qa_transfer.subprocess.run", return_value=wrong
-            ) as run, self.assertRaisesRegex(ValueError, "wrong actor"):
-                qa_transfer.lane_transfer(command, QA_RETURN, CARD, None)
-            run.assert_called_once()
+            self.assertEqual(json.loads(output.call_args.args[0]),
+                             {"status": "waiting", "column": "QA", "detail": "QA receipt awaiting board transfer"})
 
     def test_qa_failure_rejects_stale_head_or_base(self):
         for field in ("base_sha", "head_sha", "pr_number"):
@@ -89,25 +90,30 @@ class DispatchTest(TestCase):
                                              dict(CARD, **{field: "stale"}))
 
     def test_review_changed_review_or_head_rejected_after_claim(self):
-        card = dict(CARD, status="Review", lane="review", handoff_id="handoff", review_id=23, review_lane="standard")
-        evidence = dict(card, status="eligible", lane="standard", openhands_review="required")
-        for field, value in (("base_sha", "c" * 40), ("head_sha", "d" * 40),
-                             ("handoff_id", "other"), ("review_id", 100), ("status", "waiting")):
-            with self.subTest(field=field), TemporaryDirectory() as directory:
+        for change in ({"base_sha": TREE}, {"head_sha": BASE}, {"handoff_id": "other"}, {"review_id": 100}, None):
+            with self.subTest(change=change), TemporaryDirectory() as directory:
+                root = Path(directory)
                 board = self.board_for_claim()
                 board.column.return_value = "Review"
-                board.assignees.side_effect = [[], [1167576]]
+                board.assignees.side_effect = [[], [], [SCOPE["board_id"]], [SCOPE["board_id"]]]
                 board.assignment_event.side_effect = [None, {"id": 1}]
-                board.handoff.return_value = dict(evidence, **{field: value})
-                with mock.patch("dispatch.revision", return_value={"base_sha": BASE}), self.assertRaises(ValueError):
-                    dispatch.transact(board, SCOPE, card, 15, mock.Mock(), {}, Path(directory))
+                fresh = dict(REVIEW, **change) if change else None
+                with (mock.patch("dispatch.prepare", return_value=root),
+                      mock.patch("dispatch.plan_card", return_value=fresh),
+                      mock.patch("dispatch.subprocess.run") as launch,
+                      self.assertRaisesRegex(ValueError, "native eligibility changed")):
+                    dispatch.transact(board, SCOPE, SOURCE, REVIEW, 15, mock.Mock(), LANES, root, [], mock.Mock())
                 board.edit_claim.assert_called_once_with(11, "--add-assignee")
+                self.assertEqual(json.loads(next(root.glob("run-*/attempt.json")).read_text())["phase"], "preflight")
+                launch.assert_not_called()
 
     @staticmethod
     def board_for_claim():
         board = mock.Mock()
         board.scope = SCOPE
-        board.issue_state.return_value = {"state": "open"}
+        board.issue_state.return_value = {"state": "open", "labels": []}
+        board.items.return_value = [{"id": SCOPE["item_node"], "status": "Review", "content": {}}]
+        board.assignment_event.return_value = {"id": 1}
         board.assignees.return_value = []
         board.column.return_value = "QA"
         return board
@@ -116,8 +122,8 @@ class DispatchTest(TestCase):
         run = root / "run-previous"
         run.mkdir()
         entry = run / "attempt.json"
-        qa_transfer.save(entry, {"scope": scope, "phase": phase, "card": CARD, "started": started,
-                                 "assignment": {"id": 1}, "prior_assignment": None})
+        qa_transfer.save(entry, {"id": run.name, "scope": scope, "source": SOURCE, "phase": phase, "card": CARD,
+                                 "started": started, "assignment": {"id": 1}, "prior_assignment": None})
         return entry
 
     def test_duplicate_launch_ignores_title_change(self):
@@ -126,7 +132,9 @@ class DispatchTest(TestCase):
             self.journal(root, "settled")
             board = self.board_for_claim()
             with mock.patch("dispatch.result_status"), mock.patch("dispatch.subprocess.run") as launch:
-                dispatch.transact(board, SCOPE, dict(CARD, title="new title"), 15, mock.Mock(), {}, root)
+                attempts = [record for _, record in dispatch.attempts_for(root, SCOPE)]
+                dispatch.transact(board, SCOPE, SOURCE, dict(CARD, title="new title"), 15, mock.Mock(), LANES,
+                                  root, attempts, mock.Mock())
             launch.assert_not_called()
             board.edit_claim.assert_not_called()
 
@@ -153,7 +161,7 @@ class DispatchTest(TestCase):
             self.journal(root, "settled", scope=dict(SCOPE, project_number=2))
             board = self.board_for_claim()
             with self.assertRaisesRegex(ValueError, "another profile"):
-                dispatch.transact(board, SCOPE, CARD, 15, mock.Mock(), {}, root)
+                dispatch.attempts_for(root, SCOPE)
             board.assert_not_called()
             board.edit_claim.assert_not_called()
 
@@ -166,7 +174,7 @@ class DispatchTest(TestCase):
             with mock.patch("dispatch.subprocess.run") as launch, self.assertRaisesRegex(
                 ValueError, "launch outcome unknown"
             ):
-                dispatch.transact(board, SCOPE, CARD, 15, mock.Mock(), {}, root)
+                dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock())
             launch.assert_not_called()
             board.edit_claim.assert_not_called()
 
@@ -177,9 +185,9 @@ class DispatchTest(TestCase):
             board = self.board_for_claim()
             board.assignees.return_value = [1167576]
             with self.assertRaisesRegex(ValueError, "release outcome ambiguous"):
-                dispatch.transact(board, SCOPE, CARD, 15, mock.Mock(), {}, root)
+                dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock())
             board.assignees.return_value = []
-            dispatch.transact(board, SCOPE, CARD, 15, mock.Mock(), {}, root)
+            dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock())
             self.assertEqual(json.loads(path.read_text())["phase"], "settled")
             board.edit_claim.assert_not_called()
 
@@ -190,14 +198,278 @@ class DispatchTest(TestCase):
             board = self.board_for_claim()
             board.assignment_event.return_value = None
             with self.assertRaisesRegex(ValueError, "claim write outcome ambiguous"):
-                dispatch.transact(board, SCOPE, CARD, 15, mock.Mock(), {}, root)
+                dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock())
             board.edit_claim.assert_not_called()
             board.assignment_event.return_value = {"id": 1}
-            board.assignees.side_effect = [[1167576], [1167576], []]
-            dispatch.transact(board, SCOPE, CARD, 15, mock.Mock(), {}, root)
+            board.assignees.side_effect = [[1167576], [1167576], [1167576], [1167576], []]
+            dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock())
             self.assertEqual(json.loads(path.read_text())["phase"], "settled")
             self.assertFalse(json.loads(path.read_text())["started"])
             board.edit_claim.assert_called_once_with(11, "--remove-assignee")
+
+
+class LifecycleTest(TestCase):
+    board_for_claim = staticmethod(DispatchTest.board_for_claim)
+    journal = DispatchTest.journal
+    def test_claim_or_column_drift_during_source_reads_prevents_spawn(self):
+        for drift in ("column", "assignment"):
+            with self.subTest(drift=drift), TemporaryDirectory() as directory:
+                root = Path(directory)
+                board = self.board_for_claim()
+                board.column.return_value = "Review"
+                board.assignees.side_effect = [[], [], [SCOPE["board_id"]], [SCOPE["board_id"]], [SCOPE["board_id"]]]
+                board.assignment_event.side_effect = [None, {"id": 1}, {"id": 2}]
+                board.assignment_matches.side_effect = lambda _, __, stored, current: stored == current
+
+                def source_after_drift(*args):
+                    if drift == "column":
+                        board.column.return_value = "QA"
+                    return SOURCE
+
+                with (mock.patch("dispatch.prepare", return_value=root),
+                      mock.patch("dispatch.plan_card", return_value=REVIEW),
+                      mock.patch("dispatch.revision", side_effect=source_after_drift),
+                      mock.patch("dispatch.subprocess.run") as launch,
+                      self.assertRaisesRegex(ValueError, "card moved or claim changed after preflight")):
+                    dispatch.transact(board, SCOPE, SOURCE, REVIEW, 15, mock.Mock(), LANES, root, [], mock.Mock())
+                launch.assert_not_called()
+                board.edit_claim.assert_called_once_with(11, "--add-assignee")
+                state = json.loads(next(root.glob("run-*/attempt.json")).read_text())
+                self.assertEqual((state["phase"], state["assignment"], state["started"]), ("preflight", {"id": 1}, False))
+
+    def test_qa_receipt_beats_halted_wave_before_and_after_board_write(self):
+        for mutation_applied in (False, True):
+            with self.subTest(mutation_applied=mutation_applied), TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = self.journal(root, "launching")
+                qa_transfer.save(path.with_name("wave.json"), {"halted": True, "cards": []})
+                qa_transfer.save(path.with_name("qa.json"), QA_RETURN)
+                board = self.board_for_claim()
+                board.path = Path("/profile.json")
+                assigned = [SCOPE["board_id"]]
+                board.assignees.side_effect = lambda _: assigned[:]
+                board.edit_claim.side_effect = lambda *_: assigned.clear()
+                board.env = dispatch.board_env(Path("/board"), root / "board", SCOPE["repository"])
+                poisoned_qa = root / "qa/cache"
+                poisoned_qa.mkdir(parents=True)
+                (poisoned_qa / "project.json").write_text("wrong project")
+                moves = []
+                invocations = []
+
+                def transfer(argv):
+                    self.assertEqual(Path(argv[1]).name, "super-board-qa-return.py")
+                    self.assertEqual(board.env["SB_CARD_CACHE_DIR"], str(root / "board/cache"))
+                    invocations.append(argv)
+                    if len(invocations) == 1 and not mutation_applied:
+                        raise subprocess.CalledProcessError(1, "before board mutation")
+                    if board.column(11) == "QA":
+                        moves.append("Ready")
+                        board.column.return_value = "Ready"
+                    if len(invocations) == 1:
+                        raise subprocess.CalledProcessError(1, "acknowledgment lost")
+
+                board.cmd.side_effect = transfer
+                with self.assertRaises(subprocess.CalledProcessError):
+                    dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock())
+                self.assertEqual(json.loads(path.read_text())["phase"], "launching")
+                self.assertEqual(board.assignees(11), [SCOPE["board_id"]])
+                self.assertTrue(dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock()))
+                self.assertFalse(dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock()))
+                result = json.loads(path.read_text())
+                self.assertEqual(result["outcome"], {"finalStatus": "bounced", "column": "Ready", "qa": QA_RETURN})
+                self.assertEqual(moves, ["Ready"])
+                board.edit_claim.assert_called_once_with(11, "--remove-assignee")
+
+    def test_tick_recovers_closed_exact_merge_before_new_source_or_planner(self):
+        for head in (HEAD, BASE):
+            with self.subTest(head=head), TemporaryDirectory() as directory:
+                root = Path(directory)
+                attempts_root = root / "issue-11"
+                attempts_root.mkdir()
+                binding = {"runtime_sha256": "runtime", "profile_sha256": "profile"}
+                path = self.journal(attempts_root, "launching", scope=dict(SCOPE, **binding))
+                record = json.loads(path.read_text())
+                qa_transfer.save(path, dict(record, card=REVIEW))
+                config = root / "config"
+                config.mkdir()
+                qa_transfer.save(config / "binding.json", binding)
+                board = self.board_for_claim()
+                board.column.return_value = "Done"
+                board.issue_state.return_value["state"] = "closed"
+                board.authenticated.return_value = SCOPE["board_id"]
+                assigned = [SCOPE["board_id"]]
+                board.assignees.side_effect = lambda _: assigned[:]
+                board.edit_claim.side_effect = lambda *_: assigned.clear()
+                repo = {"id": SCOPE["repository_id"]}
+                board.read.side_effect = [
+                    {"number": 100, "merged": True, "merge_commit_sha": TREE, "head": {"sha": head, "repo": repo},
+                     "base": {"repo": repo, "ref": "main"}},
+                    {"status": "ahead", "merge_base_commit": {"sha": TREE}},
+                ]
+                with (mock.patch.multiple(dispatch, STATE=root, CONFIG=config),
+                      mock.patch("dispatch.native_paths"),
+                      mock.patch("dispatch.activation_binding", return_value={"source": SOURCE}),
+                      mock.patch("dispatch.authenticated_client", return_value="/board"),
+                      mock.patch("dispatch.exclusion", return_value=nullcontext(15)),
+                      mock.patch("dispatch.board_identity", return_value="Done"),
+                      mock.patch("dispatch.revision") as revision,
+                      mock.patch("dispatch.planner") as planner,
+                      mock.patch("dispatch.execution_envs") as fresh,
+                      mock.patch("dispatch.result_status") as result):
+                    if head == HEAD:
+                        dispatch.run("tick", binding, board, mock.Mock())
+                        result.assert_called_once_with(board, 11, "Done", "recovered")
+                        self.assertEqual(json.loads(path.read_text())["outcome"],
+                                         {"column": "Done", "merged": {"pr_number": 100, "head_sha": HEAD, "merge_sha": TREE}})
+                        board.edit_claim.assert_called_once_with(11, "--remove-assignee")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "exact merged PR"):
+                            dispatch.run("tick", binding, board, mock.Mock())
+                        board.edit_claim.assert_not_called()
+                    for operation in (revision, planner, fresh):
+                        operation.assert_not_called()
+
+
+    def test_merge_recovery_observes_lost_closure_ack_before_moving_done(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = self.journal(root, "launching")
+            qa_transfer.save(path, dict(json.loads(path.read_text()), card=REVIEW))
+            board = self.board_for_claim()
+            board.repo = SCOPE["repository"].lower()
+            board.card = ["card"]
+            board.column.return_value = "Review"
+            assigned = [SCOPE["board_id"]]
+            board.assignees.side_effect = lambda _: assigned[:]
+            board.edit_claim.side_effect = lambda *_: assigned.clear()
+            repo = {"id": SCOPE["repository_id"]}
+            pr = {"number": 100, "merged": True, "merge_commit_sha": TREE, "head": {"sha": HEAD, "repo": repo},
+                  "base": {"repo": repo, "ref": "main"}}
+            comparison = {"status": "ahead", "merge_base_commit": {"sha": TREE}}
+            board.read.side_effect = [pr, comparison, pr, comparison]
+
+            def apply(argv):
+                if argv[:3] == ["gh", "issue", "close"]:
+                    board.issue_state.return_value["state"] = "closed"
+                    raise subprocess.CalledProcessError(1, "closure acknowledgement lost")
+                board.column.return_value = "Done"
+
+            board.cmd.side_effect = apply
+            with self.assertRaises(subprocess.CalledProcessError):
+                dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock())
+            self.assertEqual(json.loads(path.read_text())["merge_step"], "close")
+            board.edit_claim.assert_not_called()
+            self.assertTrue(dispatch.recover(board, dispatch.attempts_for(root, SCOPE), mock.Mock()))
+            self.assertEqual(board.cmd.call_args_list, [
+                mock.call(["gh", "issue", "close", "11", "--repo", board.repo]),
+                mock.call(["card", "move-once", "11", "Done"]),
+            ])
+            board.edit_claim.assert_called_once_with(11, "--remove-assignee")
+            self.assertEqual(json.loads(path.read_text())["phase"], "settled")
+
+
+class HostBoundaryTest(TestCase):
+    def test_transport_pins_reject_changed_git_or_unlisted_path_entries(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("gh", "git"):
+                path = root / name
+                path.write_text("#!/bin/sh\nexit 0\n")
+                path.chmod(0o700)
+            digests = {p.name: install.fingerprint(p)["sha256"] for p in root.iterdir()}
+            self.assertEqual(dispatch.pinned_executables(root, digests, {"git", "gh"}), root)
+            (root / "git").write_text("#!/bin/sh\nexit 1\n")
+            with self.assertRaisesRegex(ValueError, "unverified executable"):
+                dispatch.pinned_executables(root, digests, {"git", "gh"})
+            (root / "bash").touch()
+            with self.assertRaisesRegex(ValueError, "unexpected executable set"):
+                dispatch.pinned_executables(root, digests, {"git", "gh"})
+
+    def test_candidate_namespace_denies_board_home_state_and_proc(self):
+        if not Path("/usr/bin/bwrap").is_file():
+            self.skipTest("minis bubblewrap is required")
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            lane = path / "lane"
+            for name in ("repo", "home", "state"):
+                (lane / name).mkdir(parents=True)
+            for name in ("privileged", "runtime", "clients", "codex", "output"):
+                (path / name).mkdir()
+            for name in ("profile.json", "auth.json", "privileged/host-context", "privileged/cache",
+                         "privileged/worker.lock", "runtime/manifest.json"):
+                (path / name).write_text("synthetic witness\n")
+            root = Path("/mnt/controller")
+            env = dispatch.board_env(path / "clients", path / "privileged", SCOPE["repository"])
+            script = """
+import json, os
+from pathlib import Path
+board = Path(os.sys.argv[1])
+host_pid = os.sys.argv[2]
+assert sorted(p.name for p in board.glob('*')) == []
+assert not board.exists()
+assert not Path(f'/proc/{host_pid}/root').exists()
+assert os.environ['HOME'] == '/lane/home'
+assert 'GH_TOKEN' not in os.environ and 'SB_INFRA_LANE' not in os.environ
+assert not Path('/run/user').exists()
+assert not Path.home().joinpath('.config/gh').exists()
+Path('candidate-work').write_text('candidate only')
+Path(os.environ['SB_CARD_CACHE_DIR']).mkdir()
+Path(os.environ['SB_CARD_CACHE_DIR'], 'poison').touch()
+Path(os.environ['SB_GITHUB_HALT_FILE']).write_text('QA halt')
+runtime = Path(os.sys.argv[3])
+try:
+    (runtime / 'manifest.json').write_text('tampered')
+    raise AssertionError('runtime is writable')
+except OSError:
+    pass
+print(json.dumps({"board_paths_visible": False, "host_proc_visible": False, "candidate_writes": True}))
+"""
+            command = lane_exec.sandbox_command(
+                ["/usr/bin/python3", "-B", "-c", script, str(path / "privileged"), str(os.getpid()), str(path / "runtime")],
+                folder=lane, root=root, config=path / "profile.json", runtime=path / "runtime",
+                clients=path / "clients", codex=path / "codex", auth=path / "auth.json", output=path / "output",
+                env=dict(env, GH_TOKEN="synthetic", SB_INFRA_LANE="synthetic"))
+            command.insert(1, "--unshare-net")
+            observed = subprocess.run(command, capture_output=True, text=True, timeout=15)
+            self.assertEqual(observed.returncode, 0, observed.stderr)
+            self.assertEqual(json.loads(observed.stdout),
+                             {"board_paths_visible": False, "host_proc_visible": False, "candidate_writes": True})
+            self.assertTrue((lane / "repo/candidate-work").exists())
+            self.assertTrue((lane / "state/cache/poison").exists())
+            self.assertEqual((path / "privileged/cache").read_text(), "synthetic witness\n")
+            self.assertEqual((path / "privileged/worker.lock").read_text(), "synthetic witness\n")
+
+    def test_launcher_refuses_tampered_import_before_any_runtime_code(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            config = home / ".config/super-board/srif-observability"
+            releases = home / ".local/share/srif-observability-pipeline"
+            config.mkdir(parents=True)
+            stage = home / "stage"
+            stage.mkdir()
+            runs = home / "ran"
+            safe = stage / "dispatch.py"
+            safe.write_text("import qa_transfer\n")
+            child = stage / "qa_transfer.py"
+            child.write_text("print('verified import')\n")
+            manifest = install.json_bytes({"files": {p.name: install.fingerprint(p) for p in stage.iterdir()}})
+            (stage / "manifest.json").write_bytes(manifest)
+            digest = sha256(manifest).hexdigest()
+            release = releases / ("release-" + digest)
+            releases.mkdir(parents=True)
+            stage.rename(release)
+            (config / "binding.json").write_text(json.dumps(dict(runtime=str(release), runtime_sha256=digest)))
+            launcher = config / "launch"
+            shutil.copy2(OPS / "launch.py", launcher)
+            env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+            valid = subprocess.run([str(launcher), "check"], env=env, capture_output=True, text=True)
+            self.assertEqual((valid.returncode, valid.stdout, valid.stderr), (0, "verified import\n", ""))
+            self.assertFalse((release / "__pycache__").exists())
+            (release / "qa_transfer.py").write_text(f"from pathlib import Path\nPath({str(runs)!r}).touch()\n")
+            rejected = subprocess.run([str(launcher), "check"], env=env, capture_output=True, text=True)
+            self.assertEqual((rejected.returncode, rejected.stdout), (75, ""))
+            self.assertIn("installed runtime file changed: qa_transfer.py", rejected.stderr)
+            self.assertFalse(runs.exists())
 
 
 class NativeContractTest(TestCase):
@@ -227,7 +499,6 @@ class NativeContractTest(TestCase):
         config.write_text((OPS / "profile.json").read_text())
         args = SimpleNamespace(config=config, issue=11, pr=100, issue_comment=801, pr_comment=802,
                                expect_base=BASE, expect_head=HEAD, round="loop:rebuild-1")
-        # A configured login cannot substitute for independent numeric identity.
         with mock.patch.object(native.handoff.github_read, "check_halt"), mock.patch.object(
             native.handoff.github_read, "read", return_value=(None, {"login": "K0stIa", "id": 358874608})
         ), self.assertRaisesRegex(ValueError, "board account"):
@@ -280,6 +551,146 @@ class NativeContractTest(TestCase):
         for wrong in (replace(review, request_id="other"), replace(review, author_id=SCOPE["board_id"])):
             self.assertEqual(evaluate(scope, qa, handoff, now, SCOPE["publisher_id"], [wrong]).reason,
                              "matching_review_missing")
+
+    def planner_fixture(self):
+        fixture = self.root / "planner"
+        fixture.mkdir()
+        script = fixture / "super-board-wave-plan.sh"
+        shutil.copy2(self.bin / script.name, script)
+        (fixture / "super-board-github-read.py").write_text("raise SystemExit(0)\n")
+        decision = fixture / "decision.json"
+        (fixture / "super-board-review-handoff.py").write_text(
+            f"from pathlib import Path\nprint(Path({str(decision)!r}).read_text())\n")
+        config = fixture / "config.json"
+        profile = json.loads((OPS / "profile.json").read_text())
+        config.write_text(json.dumps(dict(profile, repo=dict(profile["repo"], path=str(fixture)))))
+        rows = fixture / "items.json"
+        deps = fixture / "deps.json"
+
+        def plan(board, row, *, evidence, approved=False):
+            rows.write_text(json.dumps({"items": [row]}))
+            decision.write_text(json.dumps(evidence))
+            deps.write_text(json.dumps({"11": {"runnable": True, "needsYou": True, "needsYouDone": approved,
+                                               "parseable": True, "blockers": []}}))
+            return json.loads(subprocess.check_output(
+                ["bash", str(script), "--config", str(config), "--items", str(rows), "--deps", str(deps), "--uncapped"],
+                cwd=fixture, text=True))
+        return plan
+
+    def test_native_qa_bounce_requires_exact_reviewer_cycle(self):
+        plan = self.planner_fixture()
+        row = {"id": SCOPE["item_node"], "status": "QA",
+               "content": {"type": "Issue", "number": 11, "title": "QA rerun", "assignees": []},
+               "labels": ["loop:rebuild-2"]}
+        board = mock.Mock(repo=SCOPE["repository"].lower())
+        board.issue_state.return_value = {"labels": [{"name": "loop:rebuild-2"}]}
+        board.read.return_value = {"sha": HEAD, "tree": {"sha": TREE}}
+        evidence = dict(REVIEW, repository=board.repo, issue_number=11, status="eligible", reason="reviewed")
+        board.handoff.return_value = evidence
+        record = {"phase": "settled", "card": dict(REVIEW, rebuild_round="loop:rebuild-1"),
+                  "outcome": {"finalStatus": "bounced", "column": "QA", "rebuild_round": "loop:rebuild-2"}}
+        native = plan(board, row, evidence=evidence)
+        self.assertEqual(native["cards"], [])
+        self.assertEqual(native["reviewHandoffWaiting"][0]["handoff_id"], "handoff")
+        with mock.patch("dispatch.planner", return_value=native):
+            self.assertIsNone(dispatch.plan_card(board, 11, row, SOURCE))
+            stale = dict(record, outcome=dict(record["outcome"], rebuild_round="loop:rebuild-3"))
+            self.assertIsNone(dispatch.plan_card(board, 11, row, SOURCE, [stale]))
+            selected = dispatch.plan_card(board, 11, row, SOURCE, [record])
+            self.assertEqual((selected["lane"], selected["prior_qa_handoff"], selected["rebuild_round"]),
+                             ("qa", "handoff", "loop:rebuild-2"))
+            board.has_current_builder.assert_not_called()
+        duplicate = dict(record, started=True, card=selected)
+        self.assertTrue(dispatch.duplicate(duplicate, selected))
+
+    def test_same_head_review_resumes_once_after_native_human_approval(self):
+        plan = self.planner_fixture()
+        module = load(self.bin / "super-board-approval.py")
+        request = module.request_for(SCOPE["repository"], 100, HEAD, "d" * 64)
+        first = "2026-12-07T12:00:00Z"
+        second = "2026-12-07T12:00:01Z"
+        comments = [{"source": 11, "id": 85, "body": module.marker(request),
+                     "user": {"login": "board", "type": "User"}, "created_at": first, "updated_at": first}]
+        reply = {"source": 11, "id": 86, "body": "done", "user": {"login": "human", "type": "User"},
+                 "created_at": second, "updated_at": second}
+        board = DispatchTest.board_for_claim()
+        board.repo = SCOPE["repository"].lower()
+        board.column.return_value = "Blocked"
+        board.path = self.root / "config.json"
+        evidence = dict(REVIEW, repository=board.repo, issue_number=11, status="eligible", lane="standard",
+                        openhands_review="required")
+        row = {"id": SCOPE["item_node"], "status": "Blocked", "labels": ["needs-you"],
+               "content": {"type": "Issue", "number": 11, "title": "Waiting", "assignees": []}}
+        board.items.side_effect = lambda: [dict(row, status=board.column(11))]
+        board.read.return_value = {"sha": HEAD, "tree": {"sha": TREE}}
+        board.card = ["card"]
+
+        def approval():
+            verdict = module.validate(comments, request, {"board": "admin", "human": "write"}.get)
+            return ({key: verdict[key] for key in ("request", "requestId", "approvalId", "approver")}
+                    if verdict["approved"] else None)
+
+        def move(argv):
+            self.assertEqual(argv, ["card", "move-once", "11", "Review"])
+            board.column.return_value = "Review"
+
+        waiting = {"started": True, "phase": "settled", "card": REVIEW,
+                   "outcome": {"finalStatus": "human-gate", "column": "Review"}}
+        board.cmd.side_effect = move
+        with (mock.patch("dispatch.planner", side_effect=lambda *args: plan(
+                  *args, evidence=evidence, approved=approval() is not None)),
+              mock.patch("dispatch.review_evidence", side_effect=lambda *_: (evidence, approval())),
+              mock.patch("dispatch.revision", return_value=SOURCE),
+              mock.patch("dispatch.subprocess", wraps=subprocess) as process,
+              mock.patch("dispatch.result_status") as output):
+            self.assertIsNone(dispatch.plan_card(board, 11, row, SOURCE, [waiting]))
+            dispatch.transact(board, SCOPE, SOURCE, REVIEW, 15, mock.Mock(), LANES, self.root, [waiting], mock.Mock())
+            process.run.assert_not_called()
+            output.assert_called_once_with(board, 11, "Blocked", "waiting")
+            output.reset_mock()
+            self.assertFalse(module.validate([*comments, reply], dict(request, head=BASE),
+                                             {"board": "admin", "human": "write"}.get)["approved"])
+            comments.append(reply)
+            resumed = dispatch.plan_card(board, 11, row, SOURCE, [waiting])
+            self.assertEqual(resumed["approval"]["approvalId"], 86)
+            dispatch.transact(board, SCOPE, SOURCE, resumed, 15, mock.Mock(), LANES, self.root, [waiting], mock.Mock())
+            output.assert_called_once_with(board, 11, "Review", "resumed")
+            board.cmd.assert_called_once_with(["card", "move-once", "11", "Review"])
+            process.run.assert_not_called()
+            current = dispatch.plan_card(board, 11, dict(row, status="Review"), SOURCE, [waiting])
+            self.assertFalse(dispatch.duplicate(waiting, current))
+            assigned = []
+            board.assignees.side_effect = lambda _: assigned[:]
+            board.assignment_event.side_effect = lambda *_: {"id": 99} if assigned else None
+            board.read.side_effect = lambda endpoint: ({"merged": False} if "/pulls/" in endpoint
+                                                       else {"sha": HEAD, "tree": {"sha": TREE}})
+
+            def edit(issue, action):
+                if action == "--add-assignee":
+                    assigned.append(SCOPE["board_id"])
+                else:
+                    assigned.clear()
+
+            def run(argv, **kwargs):
+                output_path = Path(argv[argv.index("--output") + 1])
+                qa_transfer.save(output_path, {"halted": False, "cards": [
+                    {"number": 11, "lastLane": "review", "column": "Review", "finalStatus": "waiting"},
+                ]})
+
+            board.edit_claim.side_effect = edit
+            process.run.side_effect = run
+            contract = SimpleNamespace(TERMINAL={"waiting"})
+            with mock.patch("dispatch.prepare", return_value=self.root):
+                dispatch.transact(board, SCOPE, SOURCE, current, 15, contract, LANES, self.root, [waiting], mock.Mock())
+                settled = [record for _, record in dispatch.attempts_for(self.root, SCOPE)]
+                dispatch.transact(board, SCOPE, SOURCE, current, 15, contract, LANES, self.root,
+                                  [waiting, *settled], mock.Mock())
+            process.run.assert_called_once()
+            self.assertEqual(board.edit_claim.call_args_list,
+                             [mock.call(11, "--add-assignee"), mock.call(11, "--remove-assignee")])
+            triage = dict(current, review_lane="triage")
+            self.assertTrue(dispatch.duplicate(dict(waiting, card=dict(triage, approval=None),
+                                                     outcome={"finalStatus": "triage-held"}), triage))
 
     def test_native_merge_gate_stops_at_pending_approval(self):
         sandbox = self.root / "merge-fixture"

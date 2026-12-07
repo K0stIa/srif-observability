@@ -8,7 +8,7 @@
     "remote": "https://github.com/K0stIa/srif-observability"
   },
   "base_branch": "main",
-  "timezone": "Europe/Helsinki",
+  "timezone": "Europe/Kiev",
   "worker_backend": "workflow",
   "max_workers": 1,
   "codex": {"model": "gpt-6.2-sol"},

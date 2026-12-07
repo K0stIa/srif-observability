@@ -1,121 +1,128 @@
 # SRIF observability Super Board on minis
 
 The profile targets `K0stIa/srif-observability/main`, private Project 5, and
-issue 11. Issue 11 maps to Linear WOR-231 and starts in Backlog. The profile has
-one admission and launches one native Codex lane per tick. The profile waits
-for required OpenHands review of the current QA handoff and for the native
-human merge gate.
+issue 11. Issue 11 maps to Linear WOR-231 and starts in Backlog. Each tick
+reconciles one unfinished attempt or considers one native Codex lane.
+OpenHands review and human merge approval are required.
 
 - [Project 5](https://github.com/users/K0stIa/projects/5)
 - [Execution issue 11](https://github.com/K0stIa/srif-observability/issues/11)
 - [Linear WOR-231](https://linear.app/pet-work/issue/WOR-231/viznachiti-spilnu-evidence-manifest-schema-v1)
 
-## Check the installed profile
+## Install or check the inactive profile
 
-Run these commands on minis from the reviewed onboarding worktree. The
-installer uses the native stateless file hashes and modes in
-`native-files.json`. The source is the installed VIO toolkit at commit
-`02e6264aa99abbbfb34422c984665b7c67a06737`. The native pstack skill source is
+Run from the reviewed onboarding worktree on minis. The native VIO checkout
+is at `02e6264aa99abbbfb34422c984665b7c67a06737`. The installed toolkit files
+include untracked files. `native-files.json` pins the actual bytes and mode
+of each source file. The pstack skills came from
 `5573a13cdde25c3aed1801699c0b2c3b94157a38`.
 
 ```bash
 native=/home/kos/workspace/catkin_ws_slam/worktrees/srif_vio_project_2/.claude
-cfg=/home/kos/.config/super-board/srif-observability
-state=/home/kos/.local/state/super-board/srif-observability
-ctl=/home/kos/workspace/srif-observability-pipeline
+cfg=$HOME/.config/super-board/srif-observability
+state=$HOME/.local/state/super-board/srif-observability
+ctl=$HOME/workspace/srif-observability-pipeline
 python3 -B ops/super_board/install.py --native "$native"
 release=$(jq -r .runtime "$cfg/binding.json")
 mkdir -m 700 -p "$ctl/.claude" "$state/native/worker"
 ln -s "$release/bin" "$ctl/.claude/bin"
 ln -s "$release/skills" "$ctl/.claude/skills"
 ln -s "$state/native" "$ctl/.claude/super-board"
-python3 -B "$release/dispatch.py" check
+"$cfg/launch" check
 ```
 
-Use the existing links if they already resolve to those targets. To install a
-reviewed update to an inactive runtime, pass `--replace-inactive` and point
-`bin` and `skills` at the new release before running `check`. The config,
-runtime, state, and Git checkout above are dedicated to this profile. The
-installer copies the native scripts and skills. It applies a scoped change to
-the release's lane launcher for pinned prompt paths, the two QA transfers, and
-the lane's filesystem grants.
+For an inactive update, pass `--replace-inactive` and repoint the dedicated
+`bin` and `skills` links to the new release. The installer locks against
+dispatch and refuses to rebind while activation or an unfinished journal
+is present. Leave earlier releases available for inspection. The launcher
+runs outside the release, disables Python bytecode, and verifies each
+installed file and the complete file set before loading the dispatcher.
 
-`check` verifies the current GitHub repository, checkout, base tree, project,
-issue, and board actor. Exit 75 with `activation binding absent` means those
-checks passed and dispatch is disabled.
+`check` uses the pinned GitHub CLI to read the bootstrap board actor,
+repository, project, card, and controller base tree. It reports exit 75
+with `activation binding absent` after those checks pass on an inactive
+profile. `admit` and `tick` hold at the same guard before board writes.
 
-## Qualify the actor bindings
+## Qualify the role clients
 
-The board caller is `K0stIa` (1167576). QA and OpenHands use the publisher
-`c0de-b0tik` (358874608) with separate role execution. The onboarded project
-is private. In the verified preflight, the board caller could update Project
-5. GitHub returned `read` for the publisher's repository permission.
+The controller uses `K0stIa` (1167576). QA and OpenHands use
+`c0de-b0tik` (358874608) through independently verified service contexts.
+Install one pinned `gh` and one pinned `git` in each of
+`$cfg/clients/{board,builder,reviewer,qa,openhands}/`. The controller uses
+only the board client for claims, native QA transfers, and recovery. Its
+active lanes use the Builder, Reviewer, and QA clients respectively.
 
-Before activating, verify a trusted QA client with repository write and
-Project 5 read access. Verify the OpenHands service's real client has the
-repository authority it needs to publish a review, and verify its subscription
-to `openhands-review` for this repository. The VIO service and configuration
-are out of scope. Verify that the board and QA role clients support the native
-GH CLI calls and Git transport of their lanes under the intended actors.
+The lane launcher uses bubblewrap to give Codex a fresh copy of the pinned
+controller revision, a separate home, and a separate cache and halt file.
+It binds the reviewed runtime and profile read-only. The candidate namespace
+has its own PID and IPC namespaces. It contains no host home, host session
+sockets, board client, controller Git metadata, or board lock and journal.
+Provision the standalone Codex binaries listed in `activation.example.json`
+under `$cfg/codex/bin` and a dedicated model-only auth file with mode 0600 at
+`$cfg/codex/auth.json`. Treat anything visible to the lane as readable by
+the candidate, including its client files and model auth file.
 
-Install reviewed, role-scoped `gh` clients under `$cfg/clients/{board,qa,openhands}/`.
-Keep credential storage and retrieval in the client boundary. The lane runs
-candidate code, so the clients must enforce repository and operation scope
-outside that code and keep credential readback, unrelated GitHub operations,
-and direct base writes outside the lane. If required, use a role-scoped Git
-transport alongside the matching client. Confirm those properties using the
-client's actual service boundary. The dispatcher checks pinned client bytes,
-actor IDs and permissions. It cannot establish those isolation or
-subscription properties through the GitHub permission probe.
+Verify the role clients at their actual service boundary. They must keep
+GitHub credentials server-side and enforce the repository, card, and allowed
+operations for each role. Test denial of credential readback, unrelated
+GitHub operations, direct base writes, and attempts to bypass the native
+human approval gate, including posting approval as a worker. Verify the
+allowed native GH CLI and Git operations. QA requires repository write
+authority and read access to private Project 5. Verify actual OpenHands
+review publication authority and a live subscription to `openhands-review`
+for this repository.
 
-Once independent QA and review of the onboarding commit and the client
-qualification are complete, create `$cfg/activation.json` with the shape in
-`activation.example.json`. Use the profile, runtime, base commit, and tree
-printed by `check`. Set each client digest with `sha256sum`. The binding
-contains paths and hashes. Keep credential values in the intended
-authenticated clients and never put them in this file.
+The existing Canvas publisher context authenticated as `c0de-b0tik` with
+OAuth scope `repo`. It reported `push=false` and GitHub rejected the Project 5
+query with `INSUFFICIENT_SCOPES` for `read:project`. This context cannot
+qualify the native QA role.
 
-## Admit and dispatch WOR-231
+After independent review and service qualification, bind the reviewed
+profile, runtime, live source, and executable hashes using
+`activation.example.json`. Its qualification fields record the operator's
+verified service evidence. The dispatcher checks hashes, actor IDs, and
+GitHub reach with read-only requests. Record the scope-denial results and
+subscription evidence before setting the qualification fields.
+
+## Admit, dispatch and recover
 
 ```bash
-python3 -B "$release/dispatch.py" check
-python3 -B "$release/dispatch.py" admit
-python3 -B "$release/dispatch.py" tick
+"$cfg/launch" check
+"$cfg/launch" admit
+"$cfg/launch" tick
 ```
 
-`admit` checks dependencies and moves the selected Backlog card to Ready once.
-`tick` plans the selected card, claims it, confirms the assignment event and
-launches one native `--single-stage` wave. Invoke later ticks for the next
-eligible stage. QA publication and the board transfer use the native scripts.
-The dispatcher waits in Review until a native handoff check finds the required
-review for the exact PR, base, head, and handoff. The Reviewer uses the
-unchanged merge gate. A pending human approval holds the card. An operator
-may merge the current reviewed head through the native approval process.
+`admit` moves the unassigned runnable Backlog card to Ready. A tick records
+the exact claim event, rechecks native eligibility and source, and launches
+one native stage. The QA publisher leaves its native receipt for the
+controller to verify and transfer. A Reviewer bounce returns QA to a new
+run only when the journal and live rebuild round and revision agree.
 
-## Recover or disable dispatch
+A pending approval leaves the card held. Native approval evidence can move
+Blocked to Review or allow one new Reviewer run on the same candidate.
+The Reviewer reruns the native merge gate with the current head, handoff,
+and OpenHands review. The gate independently checks the human approval.
 
-Keep the state directory during recovery. Inspect the selected issue, native
-PID and lock markers, the native GitHub halt file under `$state/native/worker`,
-and the journals under `$state/issue-11`. Reconcile the current GitHub
-assignment, column, PR head, and native transfer record before a retry. A tick
-can confirm a completed write from current evidence. It preserves an unknown
-launch or inconclusive mutation for operator reconciliation. A pinned source
-change also requires operator reconciliation before another dispatch.
+Inspect `$state/issue-11/run-*/attempt.json` and the native halt and transfer
+records on a failure. The next tick reconciles an unfinished attempt before
+fresh source authorization. A verified merge of the journaled PR and head
+can close the issue, move the card to Done, and release its claim after `main` advances.
+An unknown launch, stale assignment, or ambiguous write preserves the
+journal and holds for operator reconciliation. After recovery, sync the
+controller with remote `main` and verify a new source binding for a fresh
+launch.
 
-To disable admission and future ticks, move `$cfg/activation.json` to an
-operator-held path and stop invoking the dispatcher. Let any current wave
-finish or follow the native halt protocol. Leave the GitHub issue, board,
-branch, and journals available for reconciliation. If the card is still
-unassigned in Ready and no launch occurred, return it to Backlog using the
-dedicated profile's `super-board-card.sh move-once` operation.
+Once activation qualifies, the two dedicated systemd user unit templates
+can run `tick` every five minutes. Install and enable them separately from
+the runtime. For a maintenance window, stop scheduling new ticks and let
+the current wave finish or follow the native halt procedure.
 
-## Run the tests
+## Verify a source revision
 
 ```bash
-export SRIF_SUPER_BOARD_NATIVE="$native"
-PYTHONPATH=src:. python3 -m unittest discover -s tests -v
+SRIF_SUPER_BOARD_NATIVE="$native" PYTHONPATH=src:. python3 -B -m unittest discover -s tests -v
 ```
 
-The pinned-native tests use the installed toolkit with synthetic GitHub
-responses. The live `check` covers read-only project and repository identity.
-A staged rollout still needs authenticated runtime qualification on minis.
+The tests exercise native helpers with synthetic service responses and
+the minis filesystem namespace. The installed `check` reads live board
+metadata. Live qualification also needs the actual scoped service contexts.

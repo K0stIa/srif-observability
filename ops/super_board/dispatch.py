@@ -12,8 +12,13 @@ import subprocess
 import sys
 import tempfile
 
+if __name__ == "__main__" and "VERIFIED_BINDING" not in globals():
+    print("Super Board held: use the configured launch entry point", file=sys.stderr)
+    sys.exit(75)
+
 sys.dont_write_bytecode = True
-from install import fingerprint, verify_runtime
+from launch import fingerprint
+from lane_exec import CODEX_FILES, SYSTEM_PATH, prepare
 from qa_transfer import save, transfer_command
 
 RUNTIME = Path(__file__).resolve().parent
@@ -49,21 +54,19 @@ def read_json(path):
 
 
 def clean_env(environ):
-    # Ambient GH/Git and native board overrides take precedence over a local
-    # client binding. Start with only the host settings these commands need.
-    keys = {"USER", "LOGNAME", "LANG", "TERM", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"}
+    keys = {"USER", "LOGNAME", "LANG", "TERM"}
     return {key: value for key, value in environ.items() if key in keys or key.startswith("LC_")}
 
 
 def board_env(prefix, state, repo):
-    return dict(clean_env(os.environ), HOME=str(HOME), PATH=f"{prefix}:{HOME}/.local/bin:/usr/bin:/bin",
+    return dict(clean_env(os.environ), HOME=str(HOME), PATH=f"{prefix}:{SYSTEM_PATH}",
                 GH_HOST="github.com", GH_REPO=repo, GH_PROMPT_DISABLED="1",
                 GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="core.excludesFile",
                 GIT_CONFIG_VALUE_0=str(CONFIG / "git-excludes"), GIT_CONFIG_KEY_1="core.hooksPath",
                 GIT_CONFIG_VALUE_1="/dev/null", GIT_TERMINAL_PROMPT="0",
                 PYTHONDONTWRITEBYTECODE="1", SB_REPO_PATH=str(CONTROLLER),
-                SB_GITHUB_HALT_FILE=str(state / "native/worker/github-halt.json"),
-                SB_CARD_CACHE_DIR=str(state / "native/worker/cache"), SUPER_BOARD_HOST="codex")
+                SB_GITHUB_HALT_FILE=str(state / "github-halt.json"),
+                SB_CARD_CACHE_DIR=str(state / "cache"), SUPER_BOARD_HOST="codex")
 
 
 def load_native():
@@ -75,10 +78,11 @@ def load_native():
 
 def installed():
     require(CONFIG.resolve() == CONFIG and STATE.resolve() == STATE, "unexpected config or state path")
-    binding = read_json(CONFIG / "binding.json")
-    require((binding["runtime"], binding["state"]) == (str(RUNTIME), str(STATE))
+    binding = globals().get("VERIFIED_BINDING")
+    require(binding is not None, "use the configured launch entry point")
+    require(binding == read_json(CONFIG / "binding.json")
+            and (binding["runtime"], binding["state"]) == (str(RUNTIME), str(STATE))
             and RUNTIME.parent == RELEASES, "binding belongs to a different installation")
-    verify_runtime(RUNTIME, binding["runtime_sha256"])
     profile = CONFIG / "profile.json"
     require(fingerprint(profile)["sha256"] == binding["profile_sha256"], "profile digest changed")
     excludes = CONFIG / "git-excludes"
@@ -90,6 +94,7 @@ def installed():
         == ({"path": str(CONTROLLER), "remote": "https://github.com/" + scope["repository"]},
             {"owner": scope["board_login"], "number": scope["project_number"],
              "title": scope["project_title"]}, scope["base_ref"], scope["board_login"])
+        and config["timezone"] == "Europe/Kiev"
         and config["human_approves_merge"] is True and config["merge_policy"] == {"default": "human"}
         and config["openhands_review"] == "required"
         and config["openhands_review_label"] == "openhands-review"
@@ -153,23 +158,34 @@ def revision(board, scope):
     return {"base_sha": base, "tree_sha": tree}
 
 
-def authenticated_client(board, name, binding, actor, repo, *, project=None):
-    entry = binding[name]
-    path = Path(entry["gh"])
-    require(path.is_absolute() and path.resolve() == path and path.name == "gh"
-            and path.is_relative_to(CONFIG / "clients" / name)
-            and fingerprint(path)["sha256"] == entry["sha256"] and os.access(path, os.X_OK),
-            f"{name} must be a pinned trusted gh client outside candidate and state directories")
-    env = board_env(path.parent, STATE, repo)
+def pinned_executables(directory, pins, expected):
+    require(directory.resolve() == directory and set(pins) == expected
+            and {path.name for path in directory.iterdir()} == expected,
+            "unexpected executable set at " + str(directory))
+    for name, digest in pins.items():
+        path = directory / name
+        require(fingerprint(path)["sha256"] == digest and os.access(path, os.X_OK),
+                f"unverified executable: {path}")
+    return directory
+
+
+def authenticated_client(board, name, activation, actor, *, project=None, write=False):
+    repo = board.scope["repository"]
+    paths = pinned_executables(CONFIG / "clients" / name, activation["clients"][name], {"gh", "git"})
+    env = board_env(paths, STATE / "native/worker", repo)
+    if name != "board":
+        env.update(HOME="/nonexistent", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+
     def api(*args):
-        return json.loads(subprocess.run([str(path), "api", *args], env=env, cwd=CONFIG,
+        return json.loads(subprocess.run([str(paths / "gh"), "api", *args], env=env, cwd=CONFIG,
                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                          check=True, text=True, timeout=30).stdout)
+
     identity = api("user")
     require((identity["id"], identity["login"].casefold()) == (actor[0], actor[1].casefold()),
             f"{name} authenticated the wrong GitHub actor")
     data = api(f"repos/{repo}")
-    permission = "pull" if name == "openhands" else "push"
+    permission = "push" if write else "pull"
     require(data["id"] == board.scope["repository_id"] and data["permissions"][permission] is True,
             f"{name} has no verified {permission} access to the target repository")
     if project:
@@ -182,24 +198,36 @@ def authenticated_client(board, name, binding, actor, repo, *, project=None):
                 and (project != "write" or visible["viewerCanUpdate"] is True)
                 and project_data["node"]["id"] == board.scope["item_node"],
                 f"{name} cannot access the dedicated project/item")
-    return env
+    return paths
 
 
-def execution_envs(board, binding, current):
+def activation_binding(binding):
     activation = CONFIG / "activation.json"
     require(activation.is_file() and not activation.is_symlink(),
             "activation binding absent; infra profile remains inactive")
     data = read_json(activation)
-    require(data["runtime_sha256"] == binding["runtime_sha256"]
-            and data["profile_sha256"] == binding["profile_sha256"]
-            and data["source"] == current, "activation binding has stale profile, runtime or source identity")
+    require(all(data[name] == binding[name] for name in ("runtime_sha256", "profile_sha256")),
+            "activation binding has stale profile or runtime identity")
+    return data
+
+
+def execution_envs(board, activation, current):
+    require(activation["source"] == current, "activation binding has stale source identity")
     scope = board.scope
     board_actor = scope["board_id"], scope["board_login"]
     publisher = scope["publisher_id"], scope["publisher_login"]
-    primary = authenticated_client(board, "board", data, board_actor, scope["repository"], project="write")
-    qa = authenticated_client(board, "qa", data, publisher, scope["repository"], project="read")
-    authenticated_client(board, "openhands", data, publisher, scope["repository"])
-    return primary, qa
+    paths = {role: authenticated_client(board, name, activation, actor, project=project, write=True)
+             for role, name, actor, project in (("build", "builder", board_actor, "write"),
+                                               ("review", "reviewer", board_actor, "write"),
+                                               ("qa", "qa", publisher, "read"))}
+    authenticated_client(board, "openhands", activation, publisher)
+    require(activation["qualification"] == {"lane_clients": True, "openhands_subscription": True},
+            "scoped lane clients and OpenHands subscription require operator qualification")
+    codex = pinned_executables(CONFIG / "codex/bin", activation["codex"], CODEX_FILES)
+    auth = CONFIG / "codex/auth.json"
+    require(auth.resolve() == auth and auth.is_file() and auth.stat().st_mode & 0o077 == 0,
+            "dedicated Codex model authentication is missing or redirected")
+    return {"clients": paths, "codex": codex, "auth": auth}
 
 
 def native_paths(board):
@@ -212,8 +240,7 @@ def native_paths(board):
 
 @contextmanager
 def exclusion(board):
-    # A persistent lock serializes this profile. Native entry points also
-    # respect the ordinary workflow-wave.lock existence marker.
+    # The native Workflow runner excludes other owners by marker existence.
     with (STATE / "dispatch.lock").open("a") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         directory = STATE / "native/inflight"
@@ -250,24 +277,70 @@ def planner(board, row):
                                     capture=True))
 
 
-def plan_card(board, issue, row, source):
-    plan = planner(board, row)
-    if len(plan["cards"]) != 1:
-        return None
-    card = plan["cards"][0]
-    require(card["number"] == issue and card["status"] == row["status"], "native planner scope differs")
-    base = source["base_sha"]
-    card.update(base_sha=base)
-    issue_meta = board.issue_state(issue)
-    rounds = [label["name"] for label in issue_meta["labels"] if label["name"].startswith("loop:rebuild-")]
+def rebuild_round(board, issue):
+    labels = board.issue_state(issue)["labels"]
+    rounds = [label["name"] for label in labels if label["name"].startswith("loop:rebuild-")]
     require(len(rounds) <= 1 and all(re.fullmatch(r"loop:rebuild-[1-9][0-9]*", value) for value in rounds),
             "rebuild round is ambiguous")
-    card["rebuild_round"] = next(iter(rounds), None)
+    return next(iter(rounds), None)
+
+
+def review_evidence(board, issue, column):
+    output = board.cmd([sys.executable, str(RUNTIME / "native_evidence.py"), "review",
+                        str(board.path), str(issue), column], capture=True)
+    evidence, approval = map(json.loads, output.splitlines())
+    receipt = None
+    if approval["approved"]:
+        receipt = {key: approval[key] for key in ("request", "requestId", "approvalId", "approver")}
+    return evidence, receipt
+
+
+def reviewer_bounced(attempt, card, handoff):
+    previous = attempt["card"]
+    outcome = attempt.get("outcome", {})
+    round_label = card["rebuild_round"]
+    prior_round = previous["rebuild_round"]
+    return (attempt["phase"] == "settled" and previous["lane"] == "review"
+            and outcome.get("finalStatus") == "bounced" and outcome.get("column") == "QA"
+            and round_label is not None and outcome.get("rebuild_round") == round_label
+            and int(round_label.rsplit("-", 1)[1]) > (int(prior_round.rsplit("-", 1)[1]) if prior_round else 0)
+            and handoff["handoff_id"] == previous["handoff_id"]
+            and all(previous[key] == card[key] for key in ("number", "pr_number", "base_sha", "head_sha", "head_tree")))
+
+
+def plan_card(board, issue, row, source, attempts=()):
+    plan = planner(board, row)
+    column = row["status"]
+    if plan["cards"]:
+        card, = plan["cards"]
+    elif column == "Blocked" and any(item["number"] == issue for item in plan["resume"]):
+        card = {"number": issue, "status": column, "lane": "review", "labels": []}
+    elif column == "QA" and any(item["issue_number"] == issue for item in plan.get("reviewHandoffWaiting", [])):
+        card = {"number": issue, "status": column, "lane": "qa", "labels": []}
+    else:
+        return None
+
+    require(card["number"] == issue and card["status"] == column, "native planner scope differs")
+    base = source["base_sha"]
+    card.update(base_sha=base, rebuild_round=rebuild_round(board, issue))
     if card["lane"] == "build":
-        require(card["status"] == "Ready" and "qa" not in card["labels"], "invalid Builder assignment")
+        require(column == "Ready" and "qa" not in card["labels"], "invalid Builder assignment")
         return card
 
-    handoff = board.handoff(issue)
+    if card["lane"] == "review":
+        require(column in {"Review", "Blocked"}, "invalid Reviewer assignment")
+        handoff, approval = review_evidence(board, issue, column)
+        if (handoff["status"] != "eligible" or handoff["openhands_review"] != "required"
+                or handoff["lane"] not in {"standard", "triage"} or not handoff["review_id"]):
+            return None
+        if column == "Blocked" and (approval is None or handoff["lane"] != "standard"):
+            return None
+        card.update(handoff_id=handoff["handoff_id"], review_id=handoff["review_id"],
+                    review_lane=handoff["lane"], approval=approval)
+    else:
+        require(card["lane"] == "qa" and column == "QA", "invalid QA assignment")
+        handoff = board.handoff(issue)
+
     require(handoff["repository"] == board.repo and handoff["issue_number"] == issue
             and handoff["base_sha"] == base and SHA.fullmatch(handoff["head_sha"])
             and type(handoff["pr_number"]) is int and handoff["pr_number"] > 0,
@@ -277,17 +350,15 @@ def plan_card(board, issue, row, source):
     require(commit["sha"] == card["head_sha"] and SHA.fullmatch(commit["tree"]["sha"]),
             "PR head tree is unverified")
     card["head_tree"] = commit["tree"]["sha"]
-    if card["lane"] == "qa" and card["status"] == "QA":
+    if card["lane"] == "qa":
         if handoff["reason"] not in {"missing_handoff", "handoff_scope_changed"}:
-            return None
-        require(board.has_current_builder(issue, card["pr_number"], card["head_sha"]),
-                "QA needs the authenticated current-head Builder report")
-        return card
-    require(card["lane"] == "review" and card["status"] == "Review", "invalid downstream assignment")
-    if (handoff["status"] != "eligible" or handoff["openhands_review"] != "required"
-            or handoff["lane"] not in {"standard", "triage"} or not handoff["review_id"]):
-        return None
-    card.update(handoff_id=handoff["handoff_id"], review_id=handoff["review_id"], review_lane=handoff["lane"])
+            if (handoff["status"] != "eligible"
+                    or not any(reviewer_bounced(attempt, card, handoff) for attempt in attempts)):
+                return None
+            card["prior_qa_handoff"] = handoff["handoff_id"]
+        else:
+            require(board.has_current_builder(issue, card["pr_number"], card["head_sha"]),
+                    "QA needs the authenticated current-head Builder report")
     return card
 
 
@@ -300,49 +371,100 @@ def native_outcome(path, card, terminal):
     return rows[0]
 
 
-def verify_done(board, card):
-    require(card["lane"] == "review", "only the native Reviewer can reach Done")
+def merged_evidence(board, card):
+    if card["lane"] != "review" or card["review_lane"] != "standard":
+        return None
     pr = board.read(f"repos/{board.repo}/pulls/{card['pr_number']}")
+    if pr["merged"] is not True:
+        return None
     merge = pr["merge_commit_sha"]
-    require(pr["merged"] is True and pr["head"]["sha"] == card["head_sha"]
-            and pr["base"]["ref"] == board.scope["base_ref"]
-            and pr["base"]["repo"]["id"] == board.scope["repository_id"] and SHA.fullmatch(merge)
-            and board.issue_state(card["number"])["state"] == "closed", "Done lacks an exact merged PR")
-    comparison = board.read(f"repos/{board.repo}/compare/{merge}...{board.scope['base_ref']}")
+    scope = board.scope
+    require(pr["number"] == card["pr_number"] and pr["head"]["sha"] == card["head_sha"]
+            and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"] == scope["repository_id"]
+            and pr["base"]["ref"] == scope["base_ref"] and SHA.fullmatch(merge), "Done lacks an exact merged PR")
+    comparison = board.read(f"repos/{board.repo}/compare/{merge}...{scope['base_ref']}")
     require(comparison["status"] in {"identical", "ahead"}
             and comparison["merge_base_commit"]["sha"] == merge, "merged commit is absent from the base branch")
+    return {"pr_number": card["pr_number"], "head_sha": card["head_sha"], "merge_sha": merge}
 
 
-def finish(board, record, path, native, *, recovering=False):
+def owned_assignment(board, issue, actor, stored):
+    return (board.assignees(issue) == [actor]
+            and board.assignment_matches(issue, actor, stored, board.assignment_event(issue, actor)))
+
+
+def finalize_merge(board, record, path, column, merged):
+    issue, actor = board.scope["issue_number"], board.scope["board_id"]
+    outcome = {"column": "Done", "merged": merged}
+    require(record.get("merged_pr", merged) == merged, "merged PR evidence changed")
+    record["merged_pr"] = merged
+
+    def write_once(step, command):
+        require(record.get("merge_step") != step, f"merge recovery {step} remains uncertain")
+        board.checkpoint()
+        require(board.column(issue) == "Review" and owned_assignment(board, issue, actor, record["assignment"]),
+                "merged card changed before finalization")
+        record["merge_step"] = step
+        save(path, record)
+        board.cmd(command)
+
+    if board.issue_state(issue)["state"] == "open":
+        require(column == "Review" and record.get("merge_step") != "move", "merged issue must be closed before Done")
+        write_once("close", ["gh", "issue", "close", str(issue), "--repo", board.repo])
+    require(board.issue_state(issue)["state"] == "closed", "merged issue closure remains uncertain")
+    if column == "Review":
+        write_once("move", [*board.card, "move-once", str(issue), "Done"])
+        require(board.column(issue) == "Done", "merged card move remains uncertain")
+    return outcome
+
+
+def finish(board, record, path, native):
     issue = board.scope["issue_number"]
     actor = board.scope["board_id"]
-    column = board.column(issue)
-    folder = path.parent
     card = record["card"]
-    assignees = board.assignees(issue)
-    if assignees or record["phase"] == "launching":
-        require(assignees == [actor] and board.assignment_matches(
-            issue, actor, record["assignment"], board.assignment_event(issue, actor)),
-            "assignment no longer belongs to this attempt")
-    if record["phase"] == "launching":
-        if (folder / "wave.json").is_file():
-            outcome = native_outcome(folder / "wave.json", card, native.TERMINAL)
-            require(outcome["column"] == column, "native wave outcome differs from the board")
-            if column == "Done":
-                verify_done(board, card)
-        elif recovering and card["lane"] == "qa" and (folder / "qa.json").is_file():
+    phase = record["phase"]
+    assigned = board.assignees(issue)
+    if assigned:
+        require(owned_assignment(board, issue, actor, record["assignment"]),
+                "assignment no longer belongs to this attempt")
+    if phase == "preflight":
+        require(board.column(issue) == card["status"] and board.issue_state(issue)["state"] == "open",
+                "unlaunched card changed; preserve its claim")
+    if phase == "launching":
+        require(assigned, "assignment no longer belongs to this attempt")
+        column = board.column(issue)
+        folder = path.parent
+        if card["lane"] == "qa" and (folder / "qa.json").is_file():
             qa = read_json(folder / "qa.json")
             expected = "Ready" if qa["status"] == "bounced" else "Review"
             require(column in {"QA", expected}, "unexpected QA recovery column")
+            command = transfer_command(BIN, board.path, issue, qa, card)
+            if qa["status"] == "advanced" and "qa_run_id" in card:
+                board.cmd([sys.executable, str(RUNTIME / "native_evidence.py"), "qa-run", str(board.path),
+                           str(issue), str(card["pr_number"]), qa["qaReceipt"]["handoff_id"], card["qa_run_id"]])
             board.checkpoint()
-            board.cmd(transfer_command(BIN, board.path, issue, qa, card))
+            require(owned_assignment(board, issue, actor, record["assignment"]), "QA transfer claim changed")
+            board.cmd(command)
             require(board.column(issue) == expected, "native QA board transfer remains uncertain")
+            outcome = {"finalStatus": qa["status"], "column": expected, "qa": qa}
+        elif column in {"Review", "Done"} and (merged := merged_evidence(board, card)):
+            outcome = finalize_merge(board, record, path, column, merged)
         else:
-            raise ValueError("launch outcome unknown; preserve the claim and reconcile")
-        record.update(phase="releasing")
+            require((folder / "wave.json").is_file(), "launch outcome unknown; preserve the claim and reconcile")
+            outcome = native_outcome(folder / "wave.json", card, native.TERMINAL)
+            require(outcome["column"] == column and column != "Done",
+                    "native wave outcome differs from the board or lacks verified merge evidence")
+            require(card["lane"] != "qa" or outcome["finalStatus"] not in {"advanced", "bounced"},
+                    "QA wave is missing its native transfer receipt")
+            if card["lane"] == "review" and outcome["finalStatus"] == "bounced" and column == "QA":
+                outcome["rebuild_round"] = rebuild_round(board, issue)
+        record.update(phase="releasing", outcome=outcome)
         save(path, record)
-    if assignees:
+
+    if assigned:
         require(record["phase"] != "release-pending", "claim release outcome ambiguous")
+        board.checkpoint()
+        require(owned_assignment(board, issue, actor, record["assignment"]), "claim changed before release")
         record.update(phase="release-pending")
         save(path, record)
         board.edit_claim(issue, "--remove-assignee")
@@ -351,81 +473,147 @@ def finish(board, record, path, native, *, recovering=False):
     save(path, record)
 
 
-def transact(board, scope, card, lock_fd, native, qa_env, root):
-    issue = scope["issue_number"]
-    actor = scope["board_id"]
-    folders = sorted(root.glob("run-*"))
-    for folder in folders:
-        if not (folder / "attempt.json").is_file():
-            continue                       # Crash before the durable write intent.
-        path = folder / "attempt.json"
+def attempts_for(root, scope):
+    attempts = []
+    for path in sorted(root.glob("run-*/attempt.json")):
         record = read_json(path)
-        require(record["scope"] == scope, "journal belongs to another profile or source")
-        if record["phase"] == "claiming":
-            current = board.assignment_event(issue, actor)
-            require(current is not None and current != record["prior_assignment"]
-                    and board.assignees(issue) == [actor] and board.column(issue) == record["card"]["status"],
-                    "claim write outcome ambiguous; preserve the claim")
-            record.update(phase="releasing", assignment=current)
-            save(path, record)
-        if record["phase"] in {"launching", "releasing", "release-pending"}:
-            finish(board, record, path, native, recovering=True)
-            return
-        require(record["phase"] == "settled", "claim write outcome ambiguous; preserve the claim")
-        if card is not None and record["started"] and assignment_key(record["card"]) == assignment_key(card):
-            card = None                    # The unchanged native assignment already ran.
-    if card is None:
+        stored = record["scope"]
+        if "source" not in record:
+            stored = {key: value for key, value in stored.items() if key not in {"base_sha", "tree_sha"}}
+        require(stored == scope and record.get("id", path.parent.name) == path.parent.name,
+                "journal belongs to another profile or run")
+        source = record.get("source", record["scope"])
+        card = record["card"]
+        require(card["number"] == scope["issue_number"] and card["base_sha"] == source["base_sha"]
+                and all(SHA.fullmatch(source[key]) for key in ("base_sha", "tree_sha")),
+                "journal has invalid card or attempt source")
+        attempts.append((path, record))
+    return attempts
+
+
+def recover(board, attempts, native):
+    pending = [(path, record) for path, record in attempts if record["phase"] != "settled"]
+    require(len(pending) <= 1, "multiple unfinished attempts require reconciliation")
+    if not pending:
+        return False
+    path, record = pending[0]
+    issue, actor = board.scope["issue_number"], board.scope["board_id"]
+    if record["phase"] == "resuming":
+        require(board.column(issue) == "Review" and not board.assignees(issue),
+                "approved resume outcome ambiguous")
+        record.update(phase="settled", outcome={"column": "Review", "approval": record["card"]["approval"]})
+        save(path, record)
+        return True
+    if record["phase"] == "claiming":
+        current = board.assignment_event(issue, actor)
+        require(current is not None and current != record["prior_assignment"]
+                and board.assignees(issue) == [actor] and board.column(issue) == record["card"]["status"],
+                "claim write outcome ambiguous; preserve the claim")
+        record.update(phase="preflight", assignment=current)
+        save(path, record)
+    require(record["phase"] in {"preflight", "launching", "releasing", "release-pending"},
+            "unknown attempt phase")
+    finish(board, record, path, native)
+    return True
+
+
+def assignment_key(card):
+    return tuple(card.get(key) for key in ("number", "status", "lane", "base_sha", "head_sha",
+                                          "head_tree", "pr_number", "handoff_id", "review_id",
+                                          "review_lane", "rebuild_round", "prior_qa_handoff"))
+
+
+def duplicate(attempt, card):
+    previous = attempt["card"]
+    if not attempt["started"] or assignment_key(previous) != assignment_key(card):
+        return False
+    outcome = attempt.get("outcome", {})
+    if (card["lane"] == "review" and card["review_lane"] == "standard" and card.get("approval")
+            and (not outcome or outcome.get("finalStatus") in {"waiting", "human-gate"})
+            and card["approval"] != previous.get("approval")):
+        return False
+    return True
+
+
+def refresh_card(board, card, source, attempts, assignment=None):
+    issue, actor = card["number"], board.scope["board_id"]
+    rows = board.items()
+    require(len(rows) == 1 and rows[0]["id"] == board.scope["item_node"], "selected planner item differs")
+    row = rows[0]
+    expected = [actor] if assignment else []
+    require(row["status"] == card["status"] and board.assignees(issue) == expected,
+            "card moved or claim changed before preflight")
+    row = dict(row, content=dict(row["content"], assignees=[]))
+    fresh = plan_card(board, issue, row, source, attempts)
+    require(fresh is not None and assignment_key(fresh) == assignment_key(card)
+            and fresh.get("approval") == card.get("approval"), "native eligibility changed before mutation")
+    require(revision(board, board.scope) == source, "source changed before mutation")
+    board.checkpoint()
+    require(board.issue_state(issue)["state"] == "open" and board.column(issue) == card["status"]
+            and (owned_assignment(board, issue, actor, assignment) if assignment else not board.assignees(issue)),
+            "card moved or claim changed after preflight")
+
+
+def transact(board, scope, source, card, lock_fd, native, lanes, root, attempts, authorize):
+    issue, actor = scope["issue_number"], scope["board_id"]
+    if card is None or any(duplicate(attempt, card) for attempt in attempts):
         result_status(board, issue, board.column(issue), "waiting")
         return
     require(board.column(issue) == card["status"] and not board.assignees(issue)
             and board.issue_state(issue)["state"] == "open", "card moved or was claimed")
     folder = Path(tempfile.mkdtemp(prefix="run-", dir=root))
     path = folder / "attempt.json"
+    if card["lane"] == "qa":
+        card = dict(card, qa_run_id=folder.name)
+    record = {"id": folder.name, "scope": scope, "source": source, "card": card,
+              "assignment": None, "started": False}
+    if card["status"] == "Blocked":
+        refresh_card(board, card, source, attempts)
+        authorize()
+        record.update(phase="resuming")
+        save(path, record)
+        board.cmd([*board.card, "move-once", str(issue), "Review"])
+        recover(board, [(path, record)], native)
+        result_status(board, issue, "Review", "resumed")
+        return
+
+    lane = prepare(folder, board.cwd, board.path, RUNTIME, source, board.scope)
+    env = board_env(lanes["clients"][card["lane"]], lane / "state", board.scope["repository"])
+    env.update(HOME=str(lane / "home"), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+               SB_INFRA_LANE=str(lane), SB_INFRA_CODEX=str(lanes["codex"]), SB_INFRA_CODEX_AUTH=str(lanes["auth"]),
+               SB_INFRA_TRANSFER=str(folder / "qa.json"))
+    board.checkpoint()
+    authorize()
     before = board.assignment_event(issue, actor)
-    record = {"scope": scope, "phase": "claiming", "card": card, "assignment": None,
-              "prior_assignment": before, "started": False}
+    require(board.column(issue) == card["status"] and not board.assignees(issue), "card moved before claim")
+    record.update(phase="claiming", prior_assignment=before)
     save(path, record)
     board.edit_claim(issue, "--add-assignee")
     assignment = board.assignment_event(issue, actor)
-    require(assignment is not None and assignment != before and board.assignees(issue) == [actor]
-            and board.column(issue) == card["status"], "native board claim unconfirmed")
-    # Assignment and candidate remain pinned across the claim write.
-    require(revision(board, board.scope)["base_sha"] == card["base_sha"], "source base changed before launch")
-    if card["lane"] != "build":
-        evidence = board.handoff(issue)
-        require(all(evidence[name] == card[name] for name in ("base_sha", "head_sha", "pr_number")),
-                "PR changed before launch")
-        if card["lane"] == "review":
-            require(evidence["status"] == "eligible" and evidence["openhands_review"] == "required"
-                    and all(evidence[name] == card[name] for name in ("handoff_id", "review_id"))
-                    and evidence["lane"] == card["review_lane"], "native review changed before launch")
-    board.checkpoint()
-    record.update(phase="launching", assignment=assignment, started=True)
+    require(assignment is not None and assignment != before and board.assignees(issue) == [actor],
+            "native board claim unconfirmed")
+    record.update(phase="preflight", assignment=assignment)
     save(path, record)
-    env = dict(board.env, SB_INFRA_PROFILE=SLUG)
-    if card["lane"] == "qa":
-        env = dict(qa_env, SB_INFRA_PROFILE=SLUG, SB_INFRA_BOARD_PATH=board.env["PATH"],
-                   SB_INFRA_TRANSFER=str(folder / "qa.json"))
     argv = ["bash", str(BIN / "super-board-codex-wave.sh"), "--config", str(board.path),
             "--cards", json.dumps([card]), "--single-stage", "--codex=gpt-6.2-sol",
             "--output", str(folder / "wave.json")]
-    # Keep the dispatcher flock through a parent crash until the native wave exits.
-    # Worker stdout/stderr stays out of the dispatcher journal.
+    refresh_card(board, card, source, attempts, assignment)
+    authorize()
+    record.update(phase="launching", started=True)
+    save(path, record)
+    # The wave keeps the dispatcher flock if its parent crashes.
     subprocess.run(argv, cwd=board.cwd, env=env, pass_fds=(lock_fd,),
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     finish(board, record, path, native)
 
 
-def assignment_key(card):
-    return tuple(card.get(key) for key in ("number", "status", "lane", "base_sha", "head_sha",
-                                          "pr_number", "handoff_id", "review_id", "rebuild_round"))
-
-
-def admit(board, issue, journal, scope, requested):
+def admit(board, issue, journal, scope, requested, source=None, authorize=None):
     if journal.exists():
         record = read_json(journal)
-        require(record["scope"] == scope and record["phase"] in {"pending", "confirmed"},
-                "admission journal has different source, profile or phase")
+        recorded_scope = {key: value for key, value in record["scope"].items()
+                          if key not in {"base_sha", "tree_sha"}}
+        require(recorded_scope == scope and record["phase"] in {"pending", "confirmed"},
+                "admission journal has different profile or phase")
         if record["phase"] == "confirmed":
             return True
     else:
@@ -435,12 +623,73 @@ def admit(board, issue, journal, scope, requested):
                 and board.issue_state(issue)["state"] == "open"
                 and board.dependency_graph().get(str(issue), {}).get("runnable") is True,
                 "admission requires the selected open, runnable Backlog card")
-        save(journal, {"scope": scope, "phase": "pending"})
+        if source is not None:
+            require(revision(board, board.scope) == source, "source changed before admission")
+            authorize()
         board.checkpoint()
+        require(board.column(issue) == "Backlog" and not board.assignees(issue), "card changed before admission")
+        save(journal, {"scope": scope, "source": source, "phase": "pending"})
         board.cmd([*board.card, "move-once", str(issue), "Ready"])
     require(board.column(issue) == "Ready" and not board.assignees(issue), "Ready admission write outcome ambiguous")
-    save(journal, {"scope": scope, "phase": "confirmed"})
+    record = read_json(journal)
+    save(journal, dict(record, phase="confirmed"))
     return True
+
+
+def run(action, binding, board, native):
+    scope = board.scope
+    issue = scope["issue_number"]
+    native_paths(board)
+    if action == "check":
+        board.env = board_env(RUNTIME / "github", STATE / "native/worker", scope["repository"])
+        column = board_identity(board, scope)
+        source = revision(board, scope)
+        print(json.dumps({"profile": SLUG, "repository": scope["repository"], "project": scope["project_number"],
+                          "issue": issue, "item": scope["item_node"], "column": column,
+                          "board_actor": scope["board_id"], "source": source,
+                          "runtime_sha256": binding["runtime_sha256"], "profile_sha256": binding["profile_sha256"]}))
+        activation = activation_binding(binding)
+        authenticated_client(board, "board", activation, (scope["board_id"], scope["board_login"]),
+                             project="write", write=True)
+        execution_envs(board, activation, source)
+        print("Lane actor reach and activation binding verified.")
+        return
+
+    activation = activation_binding(binding)
+    client = authenticated_client(board, "board", activation, (scope["board_id"], scope["board_login"]),
+                                  project="write", write=True)
+    board.env = board_env(client, STATE / "native/worker", scope["repository"])
+    def authorize():
+        require(activation == activation_binding(binding), "activation changed during tick")
+        require(binding == read_json(CONFIG / "binding.json"), "installation changed during tick")
+
+    with exclusion(board) as lock_fd:
+        authorize()
+        column = board_identity(board, scope)
+        require(board.authenticated() == scope["board_id"], "board actor changed")
+        attempt_scope = dict(scope, profile_sha256=binding["profile_sha256"], runtime_sha256=binding["runtime_sha256"])
+        root = STATE / f"issue-{issue}"
+        indexed = attempts_for(root, attempt_scope)
+        if action == "tick" and recover(board, indexed, native):
+            result_status(board, issue, board.column(issue), "recovered")
+            return
+        require(all(record["phase"] == "settled" for _, record in indexed), "an attempt needs recovery")
+        source = revision(board, scope)
+        lanes = execution_envs(board, activation, source)
+        board.env["PATH"] += ":" + str(lanes["codex"])
+        board.preflight()
+        root.mkdir(mode=0o700, exist_ok=True)
+        if not admit(board, issue, root / "admission.json", attempt_scope, action == "admit", source, authorize):
+            result_status(board, issue, column, "awaiting-admission")
+            return
+        if action == "admit":
+            result_status(board, issue, board.column(issue), "admitted")
+            return
+        rows = board.items()
+        require(len(rows) == 1 and rows[0]["id"] == scope["item_node"], "selected planner item differs")
+        attempts = [record for _, record in indexed]
+        card = plan_card(board, issue, rows[0], source, attempts)
+        transact(board, attempt_scope, source, card, lock_fd, native, lanes, root, attempts, authorize)
 
 
 def main():
@@ -449,41 +698,12 @@ def main():
     args = parser.parse_args()
     binding, profile, scope = installed()
     native = load_native()
-    issue = scope["issue_number"]
-    board = native.Board(profile, issue)
+    board = native.Board(profile, scope["issue_number"])
     board.scope = scope
-    board.env = board_env(RUNTIME / "github", STATE, scope["repository"])
-    column = board_identity(board, scope)
-    source = revision(board, scope)
-    native_paths(board)
-    if args.action == "check":
-        print(json.dumps({"profile": SLUG, "repository": scope["repository"], "project": scope["project_number"],
-                          "issue": issue, "item": scope["item_node"], "column": column,
-                          "board_actor": scope["board_id"], "source": source,
-                          "runtime_sha256": binding["runtime_sha256"], "profile_sha256": binding["profile_sha256"]}))
-        execution_envs(board, binding, source)
-        print("Actor reach verified. The OpenHands subscription requires separate operational verification.")
-        return
-    board.env, qa_env = execution_envs(board, binding, source)
-    require(board_identity(board, scope) == column and revision(board, scope) == source,
-            "board or source changed during actor checks")
-    board.preflight()
-    with exclusion(board) as lock_fd:
-        board.authenticated()
-        expected = dict(scope, **source, profile_sha256=binding["profile_sha256"],
-                        runtime_sha256=binding["runtime_sha256"])
-        root = STATE / f"issue-{issue}"
-        root.mkdir(mode=0o700, exist_ok=True)
-        if not admit(board, issue, root / "admission.json", expected, args.action == "admit"):
-            result_status(board, issue, column, "awaiting-admission")
-            return
-        if args.action == "admit":
-            result_status(board, issue, board.column(issue), "admitted")
-            return
-        rows = board.items()
-        require(len(rows) == 1 and rows[0]["id"] == scope["item_node"], "selected planner item differs")
-        card = plan_card(board, issue, rows[0], source)
-        transact(board, expected, card, lock_fd, native, qa_env, root)
+    try:
+        run(args.action, binding, board, native)
+    except (native.review_apply.Busy, native.review_apply.Halted) as error:
+        raise ValueError(str(error)) from error
 
 
 if __name__ == "__main__":
@@ -491,8 +711,6 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        # Native commands and the actor client can carry service data. Keep
-        # their raw output out of logs and avoid echoing command arguments.
-        detail = str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else type(error).__name__
+        detail = str(error) if type(error) is ValueError else type(error).__name__
         print(f"Super Board held: {detail}", file=sys.stderr)
         sys.exit(75)

@@ -5,16 +5,20 @@
     "base_sha": "<live verified main commit>",
     "tree_sha": "<live verified main tree>"
   },
-  "board": {
-    "gh": "/home/kos/.config/super-board/srif-observability/clients/board/gh",
-    "sha256": "<trusted board lane client SHA-256>"
+  "clients": {
+    "board": {"gh": "<SHA-256>", "git": "<SHA-256>"},
+    "builder": {"gh": "<SHA-256>", "git": "<SHA-256>"},
+    "reviewer": {"gh": "<SHA-256>", "git": "<SHA-256>"},
+    "qa": {"gh": "<SHA-256>", "git": "<SHA-256>"},
+    "openhands": {"gh": "<SHA-256>", "git": "<SHA-256>"}
   },
-  "qa": {
-    "gh": "/home/kos/.config/super-board/srif-observability/clients/qa/gh",
-    "sha256": "<trusted QA lane client SHA-256>"
+  "codex": {
+    "codex": "<SHA-256>",
+    "codex-code-mode-host": "<SHA-256>",
+    "codex-exec-server": "<SHA-256>"
   },
-  "openhands": {
-    "gh": "/home/kos/.config/super-board/srif-observability/clients/openhands/gh",
-    "sha256": "<trusted OpenHands service context client SHA-256>"
+  "qualification": {
+    "lane_clients": false,
+    "openhands_subscription": false
   }
 }

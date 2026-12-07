@@ -1,15 +1,18 @@
-"""Route only the native post-QA transfer to the authenticated board client."""
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
 
 def save(path, data):
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
-        json.dump(data, stream, sort_keys=True)
+    atomic_write(path, json.dumps(data, sort_keys=True).encode())
+
+
+def atomic_write(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        os.fchmod(stream.fileno(), mode)
+        stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
     Path(stream.name).replace(path)
@@ -39,22 +42,16 @@ def transfer_command(bin_dir, config, issue, result, card):
         command += ["--round", receipt["round"], "--issue-comment", str(receipt["issue_comment"]),
                     "--pr-comment", str(receipt["pr_comment"])]
     else:
+        if receipt["handoff_id"] == card.get("prior_qa_handoff"):
+            raise ValueError("QA rebuild needs a fresh handoff")
         command += ["--expect-handoff", receipt["handoff_id"]]
     return command
 
 
-def lane_transfer(command, parsed, card, stdout):
-    if "SB_INFRA_TRANSFER" not in os.environ:
-        return subprocess.run(command, stdout=stdout)
+def lane_transfer(command, parsed, card):
     config = Path(command[command.index("--config") + 1])
     if transfer_command(Path(__file__).parent / "bin", config, card["number"], parsed, card) != command:
         raise ValueError("QA board transfer does not match the native lane request")
     save(Path(os.environ["SB_INFRA_TRANSFER"]), parsed)
-    env = dict(os.environ, PATH=os.environ["SB_INFRA_BOARD_PATH"])
-    scope = json.loads(Path(__file__).with_name("scope.json").read_text())
-    actor = subprocess.run(["gh", "api", "user"], env=env, text=True, check=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
-    identity = json.loads(actor.stdout)
-    if (identity["id"], identity["login"].casefold()) != (scope["board_id"], scope["board_login"].casefold()):
-        raise ValueError("board transfer client authenticated the wrong actor")
-    return subprocess.run(command, env=env, stdout=stdout)
+    print(json.dumps({"status": "waiting", "column": "QA", "detail": "QA receipt awaiting board transfer"}))
+    raise SystemExit(0)

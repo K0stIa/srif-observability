@@ -25,7 +25,7 @@ def scoped_lane(text):
 
     replace("os.chdir(root)\n", """os.chdir(root)
 sys.path.insert(0, str(script_path.parent.parent))
-from lane_exec import lane_command, read_result
+from lane_exec import LANE_STATE, lane_command, read_result
 from qa_transfer import lane_transfer
 """)
     replace("child = subprocess.Popen(command, stdin=", """command = lane_command(command, root, config_path, script_path.parent.parent,
@@ -45,6 +45,8 @@ if args.lane == 'qa':
     prompt = prompt.replace('<unique-test-run-id>', card['qa_run_id'])
 
 counts = {key:""")
+    replace("    grants = '{'", """    filesystem[LANE_STATE] = 'write'
+    grants = '{'""")
     return text
 
 

@@ -5,6 +5,7 @@ import stat
 import subprocess
 
 SYSTEM_PATH = "/usr/bin:/bin"
+LANE_STATE = "/lane/state"
 CODEX_FILES = {"codex", "codex-code-mode-host", "codex-exec-server"}
 
 
@@ -33,7 +34,7 @@ def prepare(folder, controller, profile, runtime, source, scope):
     claude.mkdir()
     for name in ("bin", "skills"):
         (claude / name).symlink_to(runtime / name)
-    (claude / "super-board").symlink_to("/lane/state")
+    (claude / "super-board").symlink_to(LANE_STATE)
     return lane
 
 
@@ -49,15 +50,15 @@ def sandbox_command(command, *, folder, root, config, runtime, clients, codex, a
                            (codex, "/lane/codex")):
         argv += ["--ro-bind", str(source), str(target)]
     for source, target in ((folder / "repo", root), (folder / "home", "/lane/home"),
-                           (folder / "state", "/lane/state"), (output, output)):
+                           (folder / "state", LANE_STATE), (output, output)):
         argv += ["--bind", str(source), str(target)]
     # The auth file is a submount of the writable home.
     argv += ["--ro-bind", str(auth), "/lane/home/.codex/auth.json"]
     child_env = {key: env[key] for key in ("GH_HOST", "GH_REPO", "GH_PROMPT_DISABLED", "PYTHONDONTWRITEBYTECODE")}
     child_env.update(HOME="/lane/home", CODEX_HOME="/lane/home/.codex", LANG="C.UTF-8",
                      PATH=f"/lane/clients:/lane/codex:{SYSTEM_PATH}", TMPDIR="/tmp",
-                     SB_REPO_PATH=str(root), SB_CARD_CACHE_DIR="/lane/state/cache",
-                     SB_GITHUB_HALT_FILE="/lane/state/github-halt.json", SUPER_BOARD_HOST="codex",
+                     SB_REPO_PATH=str(root), SB_CARD_CACHE_DIR=f"{LANE_STATE}/cache",
+                     SB_GITHUB_HALT_FILE=f"{LANE_STATE}/github-halt.json", SUPER_BOARD_HOST="codex",
                      GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0",
                      GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0="/dev/null")
     for key, value in child_env.items():

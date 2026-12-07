@@ -493,6 +493,52 @@ class NativeContractTest(TestCase):
         with self.assertRaisesRegex(ValueError, "installed runtime file changed"):
             install.verify_runtime(self.release, self.digest)
 
+    def test_native_lane_grants_only_its_state_in_the_model_permissions(self):
+        if not Path("/usr/bin/bwrap").is_file():
+            self.skipTest("minis bubblewrap is required")
+        controller = self.root / "controller"
+        controller.mkdir()
+        subprocess.run(["git", "init", "--quiet", str(controller)], check=True)
+        root = self.root / "lane"
+        for name in ("repo", "home", "state"):
+            (root / name).mkdir(parents=True)
+        config = self.root / "profile.json"
+        profile = json.loads((OPS / "profile.json").read_text())
+        config.write_text(json.dumps(dict(profile, repo=dict(profile["repo"], path=str(controller)))))
+        auth = self.root / "auth.json"
+        auth.write_text("{}")
+        clients = self.root / "clients"
+        clients.mkdir()
+        codex_dir = self.root / "codex"
+        codex_dir.mkdir()
+        codex = codex_dir / "codex"
+        codex.write_text("""#!/usr/bin/python3 -B
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+values = [args[index + 1] for index, value in enumerate(args) if value == "-c"]
+grants, = (value for value in values if value.startswith("permissions.super-board-lane.filesystem="))
+assert '"/lane/state"="write"' in grants
+assert '/native/worker' not in grants and '/issue-11' not in grants
+assert os.environ["SB_GITHUB_HALT_FILE"] == "/lane/state/github-halt.json"
+Path("/lane/state/cache").mkdir()
+result = Path(args[args.index("--output-last-message") + 1])
+result.write_text(json.dumps({"status": "failed", "column": "QA", "detail": "lane state write observed"}))
+""")
+        codex.chmod(0o700)
+        env = dispatch.board_env(clients, root / "state", SCOPE["repository"])
+        env.update(SB_INFRA_LANE=str(root), SB_INFRA_CODEX=str(codex_dir), SB_INFRA_CODEX_AUTH=str(auth),
+                   TMPDIR=str(self.root))
+        argv = ["bash", str(self.bin / "super-board-codex-lane.sh"), "--config", str(config),
+                "--card", json.dumps(dict(CARD, qa_run_id="run-fixture")), "--lane", "qa", "--codex=gpt-6.2-sol"]
+        proc = subprocess.run(["/usr/bin/bwrap", "--unshare-net", "--bind", "/", "/", "--proc", "/proc",
+                               "--dev", "/dev", "--die-with-parent", "--", *argv],
+                              cwd=controller, env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"status": "failed", "column": "QA",
+                                                  "detail": "lane state write observed"})
+        self.assertTrue((root / "state/cache").is_dir())
+
     def test_native_qa_return_rejects_qa_publisher_as_board_caller(self):
         native = load(self.bin / "super-board-qa-return.py")
         config = self.root / "profile.json"

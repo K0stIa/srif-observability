@@ -51,7 +51,12 @@ The helper opens each parent component without following symlinks and keeps thos
 directory descriptors open through preparation. It atomically creates each final
 name without replacing an existing entry. A concurrent winner must contain the
 expected bytes. The helper verifies the receipt after creation or a lost race and
-rechecks that each recorded parent path still names the opened directory.
+completes every source, output, and receipt content check before its final pass
+that confirms each recorded parent path still names the opened directory. That
+final pass is the preparation handoff point; no artifact reads or writes follow
+it before success is returned. The checks cannot prevent later path or file
+changes by a process with the same user's permissions. Verify the output and
+receipt again at the deployment gate.
 
 A failure can leave an unclaimed prepared module. Repeat preparation with the
 same paths to recover a missing receipt. A conflicting receipt remains unchanged
@@ -66,7 +71,7 @@ fixtures. They exercise a replaced staging parent, a competing output file, and
 two preparations sharing one receipt.
 The seven tests that require the deployed source are explicitly skipped when
 `SRIF_REPLAY_SOURCE` is absent. A deployment qualification must supply the
-pinned source and complete all fifteen tests without skips, then perform step 7.
+pinned source and complete all sixteen tests without skips, then perform step 7.
 
 To roll back, fence the relocated worker and restore the original release and
 its previous transport setting through the migration runbook. Keep both the

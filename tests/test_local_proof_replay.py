@@ -186,6 +186,32 @@ class FilesystemRaceTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), self.original)
         self.assertFalse(self.receipt.exists())
 
+    def test_staging_parent_replaced_during_final_source_read_is_rejected(self):
+        original_open = os.open
+        moved = self.root / "displaced-staging"
+        source_parent = self.source_dir.stat()
+        source_reads = 0
+
+        def open_with_late_parent_swap(path, flags, *args, **kwargs):
+            nonlocal source_reads
+            parent_fd = kwargs.get("dir_fd")
+            if path == self.source.name and parent_fd is not None:
+                parent = os.fstat(parent_fd)
+                if (parent.st_dev, parent.st_ino) == (source_parent.st_dev, source_parent.st_ino):
+                    source_reads += 1
+                    if source_reads == 2:
+                        self.staged_dir.rename(moved)
+                        self.staged_dir.symlink_to(self.source_dir, target_is_directory=True)
+            return original_open(path, flags, *args, **kwargs)
+
+        with patch.object(os, "open", side_effect=open_with_late_parent_swap):
+            with self.assertRaises((OSError, ValueError)):
+                self.prepare()
+        self.assertEqual(source_reads, 2)
+        self.assertEqual(self.source.read_bytes(), self.original)
+        self.assertEqual(self.output.read_bytes(), self.original)
+        self.assertEqual((moved / self.output.name).read_bytes(), self.expected)
+
     def test_shared_receipt_cannot_report_success_for_the_losing_output(self):
         original_fsync = os.fsync
         both_staged = threading.Barrier(2)

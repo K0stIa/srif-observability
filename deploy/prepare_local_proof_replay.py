@@ -153,14 +153,14 @@ def prepare_anchored(source, output, receipt, parents):
     for path, parent_fd in zip((source, output, receipt), parents):
         verify_parent(path, parent_fd)
     install_once(receipt_fd, receipt.name, receipt_bytes, 0o600)
-    for path, parent_fd in zip((source, output, receipt), parents):
-        verify_parent(path, parent_fd)
     current_source, current_meta = read_regular(source_fd, source.name)
     if (current_source != original or fingerprint(current_meta) != fingerprint(source_meta)
             or read_regular(output_fd, output.name)[0] != result):
         raise ValueError("source or staged output changed during preparation")
     if read_regular(receipt_fd, receipt.name)[0] != receipt_bytes:
         raise ValueError("receipt belongs to a different preparation")
+    for path, parent_fd in zip((source, output, receipt), parents):
+        verify_parent(path, parent_fd)
     return {"changed": changed, **record}
 
 

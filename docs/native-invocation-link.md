@@ -99,6 +99,12 @@ must bind the configured host, project and exact launcher. Two receipts claiming
 the same session remove that link instead of selecting one. Changed, missing,
 malformed or unpinned receipts cannot link sessions.
 
+If a previously observed sidecar is missing from the current bounded scan, its
+historical session and original clocks are retained, while its current canonical
+link is removed from SRIF and the derived ECC label. The prior binding is kept
+only as `historical_task_link` metadata. It can become a current link again only
+after the sidecar and pinned invocation qualify together in a later scan.
+
 For each actually observed completed worker, use `selected_rollout.py` with:
 
 - `--run-id` equal to this actual invocation UUID;

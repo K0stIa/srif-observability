@@ -394,7 +394,7 @@ class ProjectionIntegrationTests(unittest.TestCase):
         self.assertEqual((started, ended), (delivered.timestamps.source_at, delivered.timestamps.execution_at))
         self.assertEqual(tokens, 23)
 
-    def test_native_sidecar_and_ecc_link_preserve_canonical_state_and_unknown_tested_sha(self):
+    def linked_snapshot_fixture(self):
         helper = worker_tests.WorkerObservationTests()
         helper.setUp()
         self.addCleanup(helper.temp.cleanup)
@@ -437,6 +437,10 @@ class ProjectionIntegrationTests(unittest.TestCase):
                       board_capture_path=cap, board_capture_result_path=result)
         with patch("srif_obs.collectors.board_projection.normalize_capture", return_value=normalized):
             snapshot = collect_snapshot(cfg)
+        return helper, doc, sid, event, cfg, normalized, snapshot
+
+    def test_native_sidecar_and_ecc_link_preserve_canonical_state_and_unknown_tested_sha(self):
+        helper, doc, sid, event, cfg, normalized, snapshot = self.linked_snapshot_fixture()
         observed = next(s for s in snapshot.sessions if s.session_id == sid)
         self.assertTrue(observed.linked)
         self.assertEqual(observed.task_id, "PVTI_fixture")
@@ -454,6 +458,63 @@ class ProjectionIntegrationTests(unittest.TestCase):
             unlinked = collect_snapshot(broken, snapshot.to_dict())
         self.assertFalse(next(s for s in unlinked.sessions if s.session_id == sid).linked)
         self.assertEqual(unlinked.tasks[0].canonical_state, "In QA")
+
+    def test_missing_sidecar_cannot_retain_live_link_after_pin_loss_or_rejection(self):
+        helper, doc, sid, event, cfg, normalized, snapshot = self.linked_snapshot_fixture()
+        observed = next(s for s in snapshot.sessions if s.session_id == sid)
+        self.assertTrue(observed.linked)
+        sidecar_path = helper.sessions / (event + ".json")
+        sidecar_raw = sidecar_path.read_bytes()
+        variants = {
+            "pin_still_valid": cfg,
+            "pin_removed": replace(cfg, native_invocation_receipts={}),
+            "pin_rejected": replace(cfg, native_invocation_receipts={doc["invocation_id"]: "0" * 64}),
+        }
+        with patch("srif_obs.collectors.board_projection.normalize_capture", return_value=normalized):
+            for name, current_cfg in variants.items():
+                with self.subTest(name=name):
+                    self.assertEqual(project_native_sessions_to_ecc_db(cfg, snapshot.sessions), 1)
+                    with sqlite3.connect(cfg.ecc_db_path) as db:
+                        before = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+                        columns = [r[1] for r in db.execute("PRAGMA table_info(sessions)")]
+                    sidecar_path.unlink()
+                    try:
+                        retained_snapshot = collect_snapshot(current_cfg, snapshot.to_dict())
+                        retained = next(s for s in retained_snapshot.sessions if s.session_id == sid)
+                        self.assertFalse(retained.linked)
+                        self.assertIsNone(retained.task_id)
+                        self.assertIsNone(retained.source_observation["task_link"])
+                        self.assertEqual(retained.source_observation["historical_task_link"],
+                                         observed.source_observation["task_link"])
+                        self.assertEqual(retained.timestamps, observed.timestamps)
+                        self.assertEqual(retained.execution, observed.execution)
+                        self.assertEqual(retained.run_id, observed.run_id)
+                        self.assertEqual(retained.source_observation["native_usage"],
+                                         observed.source_observation["native_usage"])
+                        self.assertNotIn("canonical_vio_task_id=PVTI_fixture", retained.note)
+                        self.assertNotIn("domain=github-project-2", retained.note)
+                        self.assertEqual(retained_snapshot.tasks[0].canonical_state, "In QA")
+                        self.assertEqual(project_native_sessions_to_ecc_db(current_cfg, retained_snapshot.sessions), 0)
+                        with sqlite3.connect(cfg.ecc_db_path) as db:
+                            after = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+                        before_values, after_values = dict(zip(columns, before)), dict(zip(columns, after))
+                        self.assertIn("canonical_vio_task=null", after_values["task"])
+                        self.assertNotIn("PVTI_fixture", after_values["task"])
+                        self.assertEqual(after_values["task_group"], "unknown")
+                        for key in columns:
+                            if key not in {"task", "task_group"}:
+                                self.assertEqual(after_values[key], before_values[key], key)
+                        repeated = collect_snapshot(current_cfg, retained_snapshot.to_dict())
+                        kept = next(s for s in repeated.sessions if s.session_id == sid)
+                        self.assertFalse(kept.linked)
+                        self.assertEqual(kept.timestamps, observed.timestamps)
+                        self.assertEqual(kept.source_observation["historical_task_link"],
+                                         observed.source_observation["task_link"])
+                    finally:
+                        sidecar_path.write_bytes(sidecar_raw)
+            restored = collect_snapshot(cfg, retained_snapshot.to_dict())
+            self.assertTrue(next(s for s in restored.sessions if s.session_id == sid).linked)
+            self.assertEqual(project_native_sessions_to_ecc_db(cfg, restored.sessions), 1)
 
 
 if __name__ == "__main__":

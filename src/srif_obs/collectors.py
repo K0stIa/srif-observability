@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import itertools
@@ -618,7 +618,9 @@ def project_native_sessions_to_ecc_db(cfg: CollectorConfig, observed_sessions=()
     if not cfg.ecc_db_path.parent.exists():
         cfg.ecc_db_path.parent.mkdir(parents=True, exist_ok=True)
     items, _, _, _, _, _ = _scan_native_sidecars_and_deliveries(cfg)
-    if not items:
+    observed_sessions = tuple(observed_sessions)
+    unlinked_ids = {s.session_id for s in observed_sessions if s.namespace == "nasiko_srif" and not s.linked}
+    if not items and not unlinked_ids:
         return 0
     conn = sqlite3.connect(str(cfg.ecc_db_path), timeout=2.0)
     try:
@@ -632,6 +634,22 @@ def project_native_sessions_to_ecc_db(cfg: CollectorConfig, observed_sessions=()
               created_at TEXT, updated_at TEXT, last_heartbeat_at TEXT
             )"""
         )
+        # A missing sidecar still leaves a historical ECC row. Remove only its
+        # current canonical label when the snapshot can no longer qualify it;
+        # preserve the delivered turn's identity, clocks, usage and other fields.
+        for sid in unlinked_ids:
+            row = conn.execute(
+                "SELECT task FROM sessions WHERE id=? AND harness='codex-rollout-adapter' "
+                "AND task_group='github-project-2'", (sid,),
+            ).fetchone()
+            if row is not None:
+                title = re.sub(r"(?<=\| )canonical_vio_task=[^ |]*", "canonical_vio_task=null", str(row[0] or ""))
+                title = title.replace("[github-project-2 |", "[unknown |")
+                conn.execute(
+                    "UPDATE sessions SET task=?, task_group='unknown' WHERE id=? "
+                    "AND harness='codex-rollout-adapter' AND task_group='github-project-2' AND task IS ?",
+                    (title, sid, row[0]),
+                )
         projected = 0
         for sc, d_match in items:
             if d_match is None:
@@ -2323,6 +2341,23 @@ def collect_snapshot(
         )
         native_handled += 1
 
+    # Keep missing observations as history, but a cached link cannot substitute
+    # for the current sidecar plus independently pinned invocation qualification.
+    for sid, previous in prior_native_sess.items():
+        if sid in native_merged or not (previous.linked or previous.task_id or previous.source_observation.get("task_link")):
+            continue
+        source = dict(previous.source_observation)
+        if isinstance(source.get("task_link"), dict):
+            source["historical_task_link"] = source["task_link"]
+        source["task_link"] = None
+        notes = [part for part in (previous.note or "").split("; ")
+                 if part != "domain=github-project-2" and not part.startswith("canonical_vio_task_id=")]
+        notes.extend(["canonical_vio_task_id=null", "historical_session_current_link_unavailable"])
+        prior_native_sess[sid] = replace(
+            previous, linked=False, task_id=None, source_observation=source,
+            link_reason="retained native session; canonical task link unavailable in current scan",
+            note="; ".join(notes),
+        )
     _retain_unobserved(native_merged, prior_native_sess, native_reasons, "Native sessions")
     sessions.extend(native_merged.values())
     native_retained = max(0, len(native_merged) - native_handled)

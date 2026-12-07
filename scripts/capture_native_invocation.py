@@ -147,7 +147,14 @@ def selected_wave(chain, launch, issue):
             continue
         index = args.index("--cards")
         require(index + 1 < len(args), "native wave cards argument missing")
-        raw = read_regular(Path(args[index + 1]), 1024 * 1024)
+        value = args[index + 1]
+        # Match the pinned wave CLI: an inline JSON array or a JSON file.
+        # Hash the original bytes; whitespace is ignored only for dispatch.
+        if value.lstrip().startswith("["):
+            raw = value.encode("utf-8")
+            require(len(raw) <= 1024 * 1024, "native wave cards argument exceeds bound")
+        else:
+            raw = read_regular(Path(value), 1024 * 1024)
         cards = json_unique(raw)
         require(isinstance(cards, list) and len(cards) == 1 and isinstance(cards[0], dict)
                 and type(cards[0].get("number")) is int and cards[0]["number"] == issue,

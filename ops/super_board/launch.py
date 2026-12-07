@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IBS
-"""Verify the bound release before loading the installed dispatcher."""
+"""Verify the bound release before loading an installed entry point."""
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -49,7 +49,16 @@ def main():
     verify_runtime(runtime, digest)
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(runtime))
-    runpy.run_path(str(runtime / "dispatch.py"), run_name="__main__", init_globals={"VERIFIED_BINDING": binding})
+    if sys.argv[1:] == ["broker"]:
+        broker_config = config / "broker.json"
+        fingerprint(broker_config)
+        broker_binding = json.loads(broker_config.read_text())
+        if any(broker_binding[name] != binding[name] for name in ("runtime", "runtime_sha256", "profile_sha256")):
+            raise ValueError("role broker config differs from the installed release binding")
+        sys.argv[1:] = ["--config", str(broker_config)]
+        runpy.run_path(str(runtime / "broker/role_broker.py"), run_name="__main__")
+    else:
+        runpy.run_path(str(runtime / "dispatch.py"), run_name="__main__", init_globals={"VERIFIED_BINDING": binding})
 
 
 if __name__ == "__main__":

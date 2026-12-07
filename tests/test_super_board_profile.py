@@ -711,6 +711,43 @@ print(json.dumps({"board_paths_visible": False, "host_proc_visible": False, "can
             self.assertEqual((path / "privileged/cache").read_text(), "synthetic witness\n")
             self.assertEqual((path / "privileged/worker.lock").read_text(), "synthetic witness\n")
 
+    def test_candidate_mounts_only_the_selected_role_socket(self):
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as own, socket.socket(socket.AF_UNIX) as other:
+            path = Path(directory)
+            for name in ("repo", "home", "state", "runtime/broker", "clients", "codex", "output", "broker/sockets"):
+                (path / name).mkdir(parents=True)
+            for name in ("profile.json", "auth.json", "runtime/broker/role_broker.py", "broker/private"):
+                (path / name).touch()
+            selected = path / "broker/sockets/qa.sock"
+            sibling = selected.with_name("board.sock")
+            for listener, address in ((own, selected), (other, sibling)):
+                listener.bind(str(address))
+                address.chmod(0o600)
+                listener.listen()
+            own.settimeout(2)
+            script = """
+from pathlib import Path
+import socket, sys
+selected, broker_code = map(Path, sys.argv[1:])
+assert sorted(path.name for path in selected.parent.iterdir()) == [selected.name]
+assert not (selected.parent.parent / "private").exists()
+assert not broker_code.exists()
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(str(selected))
+    client.sendall(b"selected role")
+"""
+            env = dispatch.board_env(path / "clients", path / "state", SCOPE["repository"])
+            argv = lane_exec.sandbox_command(
+                ["/usr/bin/python3", "-IB", "-c", script, str(selected), str(path / "runtime/broker/role_broker.py")],
+                folder=path, root=Path("/mnt/controller"), config=path / "profile.json", runtime=path / "runtime",
+                clients=path / "clients", codex=path / "codex", auth=path / "auth.json", output=path / "output",
+                env=env, role_socket=selected)
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            client, _ = own.accept()
+            with client:
+                self.assertEqual(client.recv(32), b"selected role")
+
     def test_launcher_refuses_tampered_import_before_any_runtime_code(self):
         with TemporaryDirectory() as directory:
             home = Path(directory)
@@ -823,6 +860,15 @@ class NativeContractTest(TestCase):
         helper.chmod(0o700)
         network = self.release / "lane_network.py"
         network.write_text(network.read_text().replace('SLIRP = "/usr/bin/slirp4netns"', f"SLIRP = {str(helper)!r}"))
+        sockets = self.root / "sockets"
+        sockets.mkdir()
+        launcher = self.release / "lane_exec.py"
+        launcher.write_text(launcher.read_text().replace(str(lane_exec.ROLE_SOCKETS), str(sockets)))
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        qa_socket = sockets / "qa.sock"
+        listener.bind(str(qa_socket))
+        qa_socket.chmod(0o600)
+        listener.listen()
         controller = self.root / "controller"
         controller.mkdir()
         subprocess.run(["git", "init", "--quiet", str(controller)], check=True)
@@ -848,10 +894,11 @@ grants, = (value for value in values if value.startswith("permissions.super-boar
 assert '"/lane/state"="write"' in grants
 assert '/native/worker' not in grants and '/issue-11' not in grants
 assert os.environ["SB_GITHUB_HALT_FILE"] == "/lane/state/github-halt.json"
+assert Path("TEST_QA_SOCKET").is_socket()
 Path("/lane/state/cache").mkdir()
 result = Path(args[args.index("--output-last-message") + 1])
 result.write_text(json.dumps({"status": "failed", "column": "QA", "detail": "lane state write observed"}))
-""")
+""".replace("TEST_QA_SOCKET", str(qa_socket)))
         codex.chmod(0o700)
         env = dispatch.board_env(clients, root / "state", SCOPE["repository"])
         env.update(SB_INFRA_LANE=str(root), SB_INFRA_CODEX=str(codex_dir), SB_INFRA_CODEX_AUTH=str(auth),

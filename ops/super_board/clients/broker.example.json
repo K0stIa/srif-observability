@@ -1,6 +1,6 @@
 {
   "writes_enabled": false,
-  "branch": "issue-11-viznachiti-spilnu-evidence-manifest-schema-v1",
+  "branch": "issue-11-define-evidence-manifest-v1",
   "source": {
     "base_sha": "<verified remote main commit>",
     "tree_sha": "<verified remote main tree>"

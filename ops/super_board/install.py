@@ -13,7 +13,9 @@ from qa_transfer import atomic_write
 
 SOURCE = Path(__file__).resolve().parent
 FILES = ("dispatch.py", "launch.py", "lane_exec.py", "lane_network.py", "qa_transfer.py", "native_evidence.py",
-         "scope.json")
+         "scope.json", "broker/client_setup.py", "broker/role_broker.py", "broker/role_client.py",
+         "broker/clients/broker.example.json", "broker/clients/queries.json",
+         "broker/clients/srif-observability-role-broker.service")
 SLUG = "srif-observability"
 
 
@@ -30,7 +32,7 @@ from lane_exec import LANE_STATE, read_result, start_lane
 from qa_transfer import lane_transfer
 """)
     replace("child = subprocess.Popen(command, stdin=", """child = start_lane(command, root, config_path, script_path.parent.parent,
-                           Path(temporary), os.environ, stdin=""")
+                           Path(temporary), os.environ, lane=args.lane, stdin=""")
     replace("json.loads(output.read_text())", "read_result(output)")
     replace("move = subprocess.run([sys.executable, str(script_path.with_name('super-board-qa-return.py'))",
             "move = lane_transfer([sys.executable, str(script_path.with_name('super-board-qa-return.py'))")
@@ -41,6 +43,8 @@ from qa_transfer import lane_transfer
     replace("counts = {key:", """runtime = script_path.parent.parent
 prompt = prompt.replace('.claude/bin/', str(runtime / 'bin') + '/')
 prompt = prompt.replace('.claude/skills/', str(runtime / 'skills') + '/')
+branch = json.loads((runtime / 'broker/clients/broker.example.json').read_text())['branch']
+prompt += f'\\nUse the dedicated candidate branch {branch} for this card.\\n'
 if args.lane == 'qa':
     prompt = prompt.replace('<unique-test-run-id>', card['qa_run_id'])
 
@@ -71,8 +75,10 @@ def install(native, releases):
                 dest.write_text(scoped_lane(dest.read_text()))
             runtime_files[str(dest.relative_to(stage))] = fingerprint(dest)
         for name in FILES:
-            shutil.copy2(SOURCE / name, stage / name)
-            runtime_files[name] = fingerprint(stage / name)
+            dest = stage / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SOURCE / name.removeprefix("broker/"), dest)
+            runtime_files[name] = fingerprint(dest)
         manifest = json_bytes({
             "source_manifest_sha256": pinned["source_manifest_sha256"],
             "files": runtime_files,

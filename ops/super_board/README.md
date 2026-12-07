@@ -51,10 +51,25 @@ profile. `admit` and `tick` hold at the same guard before board writes.
 
 The controller uses `K0stIa` (1167576). QA and OpenHands use
 `c0de-b0tik` (358874608) through independently verified service contexts.
-Install one pinned `gh` and one pinned `git` in each of
-`$cfg/clients/{board,builder,reviewer,qa,openhands}/`. The controller uses
-only the board client for claims, native QA transfers, and recovery. Its
-active lanes use the Builder, Reviewer, and QA clients respectively.
+The Builder and Reviewer also use `K0stIa`. Generate the five client pairs
+from the verified release.
+
+```bash
+/usr/bin/python3 -IB "$release/broker/client_setup.py" --output "$cfg/clients"
+```
+
+Keep the output hashes for the activation binding. Fill `$cfg/broker.json`
+from `$release/broker/clients/broker.example.json` with the current release,
+profile and live source pins. Keep the broker and socket directories under
+`$state/broker` at mode 0700 and the config at 0600. The broker creates the
+sockets at mode 0600. The staged unit calls the verified profile launcher.
+Keep `writes_enabled: false` for read-only qualification.
+
+The controller uses the board client for claims, QA transfers, and recovery.
+Each native lane sees only its own role's `gh`, `git` and pathname socket.
+The native prompt and broker config pin `issue-11-define-evidence-manifest-v1`.
+The lane mounts its socket at the same absolute path as on the host. It
+needs a fresh bind after a broker restart.
 
 The lane launcher uses bubblewrap to give Codex a fresh copy of the pinned
 controller revision, a separate home, and a separate cache and halt file.
@@ -85,10 +100,14 @@ GitHub credentials server-side and enforce the repository, card, and allowed
 operations for each role. Test denial of credential readback, unrelated
 GitHub operations, direct base writes, and attempts to bypass the native
 human approval gate, including posting approval as a worker. Verify the
-allowed native GH CLI and Git operations. QA requires repository write
+allowed native GH CLI and Git operations. The broker checks native
+handoff, OpenHands and human approval evidence and runs the pinned
+verification command in a separate sandbox without network or credentials
+before the final exact-head merge request. QA requires repository write
 authority and read access to private Project 5. Verify actual OpenHands
 review publication authority and a live subscription to `openhands-review`
-for this repository.
+for this repository. The Canvas publisher has a separate credential context.
+Qualification of the local OpenHands socket requires its own publication check.
 
 The existing Canvas publisher context authenticated as `c0de-b0tik` with
 OAuth scope `repo`. It reported `push=false` and GitHub rejected the Project 5

@@ -7,6 +7,8 @@ import subprocess
 SYSTEM_PATH = "/usr/bin:/bin"
 LANE_STATE = "/lane/state"
 CODEX_FILES = {"codex", "codex-code-mode-host", "codex-exec-server"}
+ROLE_SOCKETS = Path("/home/kos/.local/state/super-board/srif-observability/broker/sockets")
+LANE_ROLES = {"build": "builder", "qa": "qa", "review": "reviewer"}
 
 
 def prepare(folder, controller, profile, runtime, source, scope):
@@ -38,7 +40,7 @@ def prepare(folder, controller, profile, runtime, source, scope):
     return lane
 
 
-def sandbox_command(command, *, folder, root, config, runtime, clients, codex, auth, output, env):
+def sandbox_command(command, *, folder, root, config, runtime, clients, codex, auth, output, env, role_socket=None):
     argv = ["/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-user", "--unshare-net",
             "--unshare-pid", "--unshare-ipc",
             "--unshare-uts", "--clearenv", "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local",
@@ -50,6 +52,15 @@ def sandbox_command(command, *, folder, root, config, runtime, clients, codex, a
     for source, target in ((runtime, runtime), (config, config), (clients, "/lane/clients"),
                            (codex, "/lane/codex")):
         argv += ["--ro-bind", str(source), str(target)]
+    broker = runtime / "broker"
+    if broker.is_dir():
+        argv += ["--tmpfs", str(broker)]
+    if role_socket is not None:
+        info = role_socket.lstat()
+        if (role_socket.resolve() != role_socket or not stat.S_ISSOCK(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid()):
+            raise ValueError("expected a private socket owned by the role broker")
+        argv += ["--ro-bind", str(role_socket), str(role_socket)]
     for source, target in ((folder / "repo", root), (folder / "home", "/lane/home"),
                            (folder / "state", LANE_STATE), (output, output)):
         argv += ["--bind", str(source), str(target)]
@@ -75,11 +86,12 @@ def start_supervisor(supervisor, sandbox, **options):
         os.close(caller)
 
 
-def start_lane(command, root, config, runtime, output, env, **options):
+def start_lane(command, root, config, runtime, output, env, *, lane=None, **options):
+    role_socket = None if lane is None else ROLE_SOCKETS / (LANE_ROLES[lane] + ".sock")
     sandbox = sandbox_command(
         command, folder=Path(env["SB_INFRA_LANE"]), root=root, config=config, runtime=runtime,
         clients=Path(env["PATH"].split(":")[0]), codex=Path(env["SB_INFRA_CODEX"]),
-        auth=Path(env["SB_INFRA_CODEX_AUTH"]), output=output, env=env)
+        auth=Path(env["SB_INFRA_CODEX_AUTH"]), output=output, env=env, role_socket=role_socket)
     return start_supervisor(["/usr/bin/python3", "-IB", str(runtime / "lane_network.py")], sandbox, **options)
 
 

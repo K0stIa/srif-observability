@@ -114,9 +114,13 @@ def open_root(path):
 
 
 class Reader:
-    def __init__(self, root, limits):
+    def __init__(self, root, limits, reference_root=None):
         self.root = Path(root)
         need(self.root.is_absolute() and ".." not in self.root.parts, "invalid_root")
+        self.reference_root = Path(reference_root) if reference_root is not None else None
+        if self.reference_root is not None:
+            need(self.reference_root.is_absolute() and self.reference_root.name
+                 and ".." not in self.reference_root.parts, "invalid_reference_root")
         limits.validate()
         self.limits, self.coverage = limits, dict.fromkeys(COVERAGE, 0)
         self.errors, self.error_count = [], 0
@@ -135,9 +139,15 @@ class Reader:
         path = Path(value)
         need(".." not in path.parts, "source_reference_escape")
         if path.is_absolute():
-            try:
-                path = path.relative_to(self.root)
-            except ValueError:
+            for candidate in (self.root, self.reference_root):
+                if candidate is None:
+                    continue
+                try:
+                    path = path.relative_to(candidate)
+                    break
+                except ValueError:
+                    pass
+            else:
                 raise SourceError("source_reference_escape") from None
         need(0 < len(path.parts) <= 12, "invalid_source_reference")
         for part in path.parts:
@@ -290,7 +300,7 @@ def same_revision(data, queue):
             and data.get("head") == queue["head_sha"])
 
 
-def read_record(reader, task, repository, repository_path):
+def read_record(reader, task, repository, repository_path, repository_reference_path=None):
     artifacts, missing, comparisons = [], {}, dict.fromkeys(BINDINGS, None)
     def read(name, optional=False, retain=True):
         raw, artifact = reader.read(name, retain=retain, optional=optional)
@@ -352,7 +362,8 @@ def read_record(reader, task, repository, repository_path):
                         dossier = object_json(body)
                         dossier_data = dossier
                         comparisons["dossier_identity_matches"] = (same_revision(dossier, queue)
-                            and dossier.get("repo") in (repository, repository_path))
+                            and dossier.get("repo") in (repository, repository_path, repository_reference_path)
+                            and dossier.get("repo") is not None)
                         comparisons["dossier_sha256_matches"] = (artifact["sha256"] == review["dossier_sha256"]
                             if review["dossier_sha256"] is not None else None)
                     elif name == "review.replay.json":
@@ -417,13 +428,18 @@ def read_record(reader, task, repository, repository_path):
             "artifacts": artifacts, "missing_reasons": missing}
 
 
-def export_capture(root, repository, repository_path, task_prefix, limits=None):
+def export_capture(root, repository, repository_path, task_prefix, limits=None, *,
+                   reference_root=None, repository_reference_path=None):
     started = utc_now()
     text(repository, r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", "invalid_repository")
     text(task_prefix, r"[A-Z][A-Z0-9]{0,20}", "invalid_task_prefix")
     need(isinstance(repository_path, str) and Path(repository_path).is_absolute()
          and ".." not in Path(repository_path).parts, "invalid_repository_path")
-    reader = Reader(root, limits or Limits())
+    if repository_reference_path is not None:
+        need(isinstance(repository_reference_path, str) and Path(repository_reference_path).is_absolute()
+             and Path(repository_reference_path).name and ".." not in Path(repository_reference_path).parts,
+             "invalid_repository_reference_path")
+    reader = Reader(root, limits or Limits(), reference_root)
     records, unavailable = [], False
     try:
         reader.root_fd = open_root(reader.root)
@@ -440,7 +456,7 @@ def export_capture(root, repository, repository_path, task_prefix, limits=None):
             reader.coverage["records_processed"] += 1
             try:
                 text(task, re.escape(task_prefix) + r"-[1-9][0-9]*", "foreign_task_domain", 80)
-                row = read_record(reader, task, repository, repository_path)
+                row = read_record(reader, task, repository, repository_path, repository_reference_path)
                 records.append(row)
                 if row["missing_reasons"] or row["byte_binding_status"] in ("partial", "mismatched", "not_available"):
                     reader.coverage["incomplete_records"] += 1
@@ -456,6 +472,8 @@ def export_capture(root, repository, repository_path, task_prefix, limits=None):
             os.close(reader.root_fd)
     reader.coverage["records_emitted"] = len(records)
     return {"schema": SCHEMA, "host": socket.gethostname(), "metadata_only": True, "raw_content_exported": False,
+            "reference_root_applied": reference_root is not None,
+            "repository_reference_path_applied": repository_reference_path is not None,
             "scope": {"repository": repository, "task_domain": "linear-proof",
                       "producer": "srif-proof-factory", "task_prefix": task_prefix},
             "capture_started_at": started, "capture_finished_at": utc_now(),
@@ -476,11 +494,15 @@ def main(argv=None):
         parser = Parser(description=__doc__)
         for name in ("state-root", "repository", "repository-path", "task-prefix"):
             parser.add_argument("--" + name, required=True)
+        parser.add_argument("--reference-root")
+        parser.add_argument("--repository-reference-path")
         for key, default in asdict(Limits()).items():
             parser.add_argument("--" + key.replace("_", "-"), type=int, default=default)
         args = parser.parse_args(argv)
         result = export_capture(args.state_root, args.repository, args.repository_path, args.task_prefix,
-                                Limits(**{key: getattr(args, key) for key in asdict(Limits())}))
+                                Limits(**{key: getattr(args, key) for key in asdict(Limits())}),
+                                reference_root=args.reference_root,
+                                repository_reference_path=args.repository_reference_path)
     except (SourceError, OSError, ValueError, TypeError, KeyError, RecursionError):
         result = {"schema": SCHEMA, "metadata_only": True, "raw_content_exported": False,
                   "health": "unavailable", "capture_finished_at": utc_now(), "records": [],

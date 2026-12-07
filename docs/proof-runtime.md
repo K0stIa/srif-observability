@@ -59,6 +59,9 @@ python3 scripts/capture_blade.py \
   --min-interval 300
 ```
 
+For a host migration, [local capture](local-capture.md) supports pinned local
+execution and explicit historical path references without editing evidence.
+
 SSH sends only the reviewed exporter on stdin, with strict host-key verification,
 forwarding disabled, a bounded timeout, and bounded output. The source exporter
 uses fixed limits of 4096 directory entries, 128 task records, 2 MiB per file and

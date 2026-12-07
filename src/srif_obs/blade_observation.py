@@ -8,7 +8,7 @@ when a bounded collection cannot see them. No scientific evidence is created her
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import hashlib
 import json
@@ -286,6 +286,7 @@ def _session(row: Any, capture: dict[str, Any], digest: str, scope: BladeScope,
         note="Historical native admission session; base SHA is not tested SHA; source identity verification is not scientific verification; Nasiko delivery not observed",
         source_observation={
             "provider": HARNESS, "project_number": scope.project_number, "issue_number": row["issue_number"],
+            "capture_host": scope.host, "first_observed_host": scope.host,
             "capture_sha256": digest, "capture_started_at": capture["capture_started_at"],
             "capture_finished_at": capture["capture_finished_at"], "native_clock_basis": basis,
             "native_usage": usage, "artifacts": clean_artifacts,
@@ -317,11 +318,21 @@ def collect_blade_sessions(*, capture_path: Path | None, result_path: Path | Non
                 _require(session.session_id not in occupied_ids, "session_id_already_observed_from_other_source")
                 prior = previous.get(session.session_id)
                 if prior:
-                    _require((prior.host, prior.repository, prior.run_id, prior.role, prior.base_sha)
-                             == (session.host, session.repository, session.run_id, session.role, session.base_sha),
+                    _require((prior.repository, prior.run_id, prior.role, prior.base_sha)
+                             == (session.repository, session.run_id, session.role, session.base_sha),
                              "native_session_identity_changed")
+                    prior_capture_host = prior.source_observation.get("capture_host", prior.host)
+                    if prior_capture_host != scope.host:
+                        artifact_key = lambda artifact: (artifact["name"], artifact["bytes"], artifact["sha256"])
+                        _require(sorted(map(artifact_key, prior.source_observation.get("artifacts", [])))
+                                 == sorted(map(artifact_key, session.source_observation["artifacts"])),
+                                 "native_transfer_artifact_mismatch")
+                    session = replace(session, host=prior.host, source_observation={
+                        **session.source_observation,
+                        "first_observed_host": prior.source_observation.get("first_observed_host", prior.host),
+                    })
                 current[session.session_id] = session
-            except (CaptureError, TypeError, ValueError) as exc:
+            except (CaptureError, KeyError, TypeError, ValueError) as exc:
                 failed += 1
                 reasons.append(str(exc) if isinstance(exc, CaptureError) else "native_record_invalid")
     except (CaptureError, OSError, TypeError, ValueError) as exc:

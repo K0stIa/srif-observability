@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture pinned Blade metadata over existing SSH; publish failures for last-good readers.
+"""Capture pinned native metadata locally or over existing SSH.
 
 No remote writes, board mutations, authentication changes, or transcript exports.
 Attempts are immutable; ``current`` alone is replaced. No attempts are deleted.
@@ -17,6 +17,7 @@ import shlex
 import signal
 import stat
 import subprocess
+import sys
 import time
 import uuid
 
@@ -156,13 +157,26 @@ def load_scope(path):
     scope = object_json(read_path(path, 16384))
     need(scope.get("schema") in (SCOPE_SCHEMA, PROOF_SCOPE_SCHEMA), "invalid_scope_schema")
     proof = scope["schema"] == PROOF_SCOPE_SCHEMA
-    keys = {"schema", "expected_host", "ssh_host", "ssh_user", "known_hosts", "state_root",
-            "repository", "exporter_path", "exporter_sha256"}
+    transport = scope.get("transport", "ssh")
+    need(transport in ("ssh", "local"), "invalid_transport")
+    keys = {"schema", "expected_host", "state_root", "repository", "exporter_path", "exporter_sha256"}
+    if "transport" in scope:
+        keys.add("transport")
+    if transport == "ssh":
+        keys.update(("ssh_host", "ssh_user", "known_hosts"))
+    else:
+        for key in ("reference_root", "repository_reference_path"):
+            if key in scope:
+                need(key != "repository_reference_path" or proof, "invalid_scope_schema")
+                absolute(scope[key])
+                keys.add(key)
     keys.update(("repository_path", "task_prefix") if proof else ("project_number", "target_branch"))
     need(set(scope) == keys, "invalid_scope_schema")
-    need(hostname(scope["expected_host"]) and hostname(scope["ssh_host"]), "invalid_ssh_host")
-    need(isinstance(scope["ssh_user"], str)
-         and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", scope["ssh_user"]), "invalid_ssh_user")
+    need(hostname(scope["expected_host"]), "invalid_expected_host")
+    if transport == "ssh":
+        need(hostname(scope["ssh_host"]), "invalid_ssh_host")
+        need(isinstance(scope["ssh_user"], str)
+             and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", scope["ssh_user"]), "invalid_ssh_user")
     need(isinstance(scope["repository"], str)
          and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}",
                           scope["repository"]), "invalid_repository")
@@ -175,24 +189,35 @@ def load_scope(path):
         branch = scope["target_branch"]
         need(isinstance(branch, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch)
              and ".." not in branch and "//" not in branch and not branch.endswith("/"), "invalid_branch")
-    for key in ("known_hosts", "state_root", "exporter_path"):
+    for key in ("state_root", "exporter_path"):
         absolute(scope[key])
     need(isinstance(scope["exporter_sha256"], str)
          and re.fullmatch(r"[0-9a-f]{64}", scope["exporter_sha256"]), "invalid_exporter_pin")
-    known_hosts = read_path(scope["known_hosts"], MAX_BYTES)
-    need(known_hosts.strip(), "empty_known_hosts")
+    known_hosts_hash = None
+    if transport == "ssh":
+        known_hosts = read_path(scope["known_hosts"], MAX_BYTES)
+        need(known_hosts.strip(), "empty_known_hosts")
+        known_hosts_hash = digest(known_hosts)
     exporter = read_path(scope["exporter_path"], MAX_BYTES, private=False)
     need(exporter and digest(exporter) == scope["exporter_sha256"], "exporter_pin_mismatch")
-    return scope, exporter, digest(known_hosts)
+    return scope, exporter, known_hosts_hash
+
+
+def exporter_arguments(scope):
+    proof = scope["schema"] == PROOF_SCOPE_SCHEMA
+    args = ["--state-root", scope["state_root"], "--repository", scope["repository"]]
+    args.extend(["--repository-path", scope["repository_path"], "--task-prefix", scope["task_prefix"]]
+                if proof else ["--project", str(scope["project_number"]), "--target-branch", scope["target_branch"]])
+    for key in ("reference_root", "repository_reference_path"):
+        if key in scope:
+            args.extend(["--" + key.replace("_", "-"), scope[key]])
+    for key, value in (PROOF_LIMITS if proof else LIMITS).items():
+        args.extend(["--" + key.replace("_", "-"), str(value)])
+    return args
 
 
 def ssh_command(scope):
-    proof = scope["schema"] == PROOF_SCOPE_SCHEMA
-    remote = ["python3", "-", "--state-root", scope["state_root"], "--repository", scope["repository"]]
-    remote.extend(["--repository-path", scope["repository_path"], "--task-prefix", scope["task_prefix"]]
-                  if proof else ["--project", str(scope["project_number"]), "--target-branch", scope["target_branch"]])
-    for key, value in (PROOF_LIMITS if proof else LIMITS).items():
-        remote.extend(["--" + key.replace("_", "-"), str(value)])
+    remote = ["python3", "-"] + exporter_arguments(scope)
     return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "UserKnownHostsFile=" + scope["known_hosts"],
             "-o", "GlobalKnownHostsFile=/dev/null",
@@ -200,6 +225,12 @@ def ssh_command(scope):
             "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
             "-o", "PermitLocalCommand=no", "-o", "ControlPath=none",
             scope["ssh_user"] + "@" + scope["ssh_host"], shlex.join(remote)]
+
+
+def capture_command(scope):
+    if scope.get("transport", "ssh") == "local":
+        return [sys.executable, "-I", "-"] + exporter_arguments(scope)
+    return ssh_command(scope)
 
 
 def run_bounded(command, stdin, seconds=TIMEOUT):
@@ -392,10 +423,13 @@ def refresh(scope_file, output_root, min_interval=300, runner=None):
             try:
                 raw, capture, code, stderr_bytes, error = None, None, None, None, None
                 try:
-                    raw, code, stderr_bytes = (runner or run_bounded)(ssh_command(scope), exporter)
+                    raw, code, stderr_bytes = (runner or run_bounded)(capture_command(scope), exporter)
                     capture, outcome = validate_capture(raw, scope, code)
                 except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
-                    error = str(exc) if isinstance(exc, BridgeError) else "ssh_or_capture_failed"
+                    failure = "local_or_capture_failed" if scope.get("transport") == "local" else "ssh_or_capture_failed"
+                    error = str(exc) if isinstance(exc, BridgeError) else failure
+                    if scope.get("transport") == "local" and error == "ssh_timeout":
+                        error = "local_exporter_timeout"
                     raw, outcome = None, "unavailable"
                 if raw is not None:
                     write_new(attempt_fd, "capture.json", raw)
@@ -408,7 +442,7 @@ def refresh(scope_file, output_root, min_interval=300, runner=None):
                            "started_at": started.isoformat(), "finished_at": now().isoformat(),
                            "scope_sha256": scope_hash, "expected_host": scope["expected_host"],
                            "exporter_sha256": scope["exporter_sha256"], "known_hosts_sha256": known_hosts_hash,
-                           "transport": "ssh-stdin-readonly-exporter", "returncode": code,
+                           "transport": scope.get("transport", "ssh") + "-stdin-readonly-exporter", "returncode": code,
                            "stderr_bytes": stderr_bytes, "error_code": error,
                            "source_health": capture["health"] if capture is not None else None}
                 write_new(attempt_fd, "result.json", encoded(receipt))

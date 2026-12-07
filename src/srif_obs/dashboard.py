@@ -400,6 +400,9 @@ def render_dashboard_html(
         session_identity = "; ".join(
             f"{key}={s[key]}" for key in ("host", "role", "run_id", "base_sha") if s.get(key)
         )
+        capture_host = (s.get("source_observation") or {}).get("capture_host")
+        if capture_host and capture_host != s.get("host"):
+            session_identity += f"; capture_host={capture_host} (host is first observation)"
         if session_identity:
             note_text = session_identity + "; " + note_text
         native_usage = (s.get("source_observation") or {}).get("native_usage")

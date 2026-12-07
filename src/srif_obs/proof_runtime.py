@@ -317,7 +317,8 @@ def _runtime(row: Any, capture: dict[str, Any], digest: str, scope: ProofScope) 
                               heartbeat_at=None, execution_at=None,
                               missing_reasons={"source_at": "native runtime status time unavailable; queue attempt clock is separate"}),
         missing_reasons=missing,
-        source_observation={"provider": PRODUCER, "host": scope.host, "task_prefix": scope.task_prefix,
+        source_observation={"provider": PRODUCER, "host": scope.host, "capture_host": scope.host,
+                            "first_observed_host": scope.host, "task_prefix": scope.task_prefix,
                             "capture_sha256": digest, "capture_started_at": capture["capture_started_at"],
                             "capture_finished_at": capture["capture_finished_at"],
                             "metadata_only": True, "raw_content_exported": False,
@@ -400,7 +401,11 @@ def hydrate_runtime(raw: dict[str, Any]) -> RuntimeRecord | None:
                                        "byte_bindings", "byte_binding_status", "artifacts")}
         row["byte_binding_basis"] = raw.get("byte_binding_basis")
         row.update({key: reported.get(key) for key in ("queue_result", "completion", "review")})
-        return _runtime(row, obs, digest, scope)
+        record = _runtime(row, obs, digest, scope)
+        first_host = obs.get("first_observed_host", scope.host)
+        _text(first_host, "first_observed_host", 256, nullable=False)
+        _need(obs.get("capture_host", scope.host) == scope.host, "invalid_cached_capture_host")
+        return replace(record, source_observation={**record.source_observation, "first_observed_host": first_host})
     except (ProofCaptureError, KeyError, TypeError, ValueError, AttributeError):
         return None
 
@@ -422,9 +427,18 @@ def collect_proof_runtime(*, capture_path: Path | None, result_path: Path | None
                 _need(counts[record.record_id] == 1, "duplicate_runtime_record")
                 prior = previous.get(record.record_id)
                 if prior is not None:
-                    _need((prior.repository, prior.task_domain, prior.task_id, prior.source_observation.get("host"))
-                          == (record.repository, record.task_domain, record.task_id, scope.host),
+                    _need((prior.repository, prior.task_domain, prior.task_id)
+                          == (record.repository, record.task_domain, record.task_id),
                           "runtime_identity_changed")
+                    if prior.source_observation.get("host") != scope.host:
+                        artifact_key = lambda artifact: (artifact["name"], artifact["bytes"], artifact["sha256"])
+                        _need(sorted(map(artifact_key, prior.artifacts)) == sorted(map(artifact_key, record.artifacts)),
+                              "runtime_transfer_artifact_mismatch")
+                    record = replace(record, source_observation={
+                        **record.source_observation,
+                        "first_observed_host": prior.source_observation.get(
+                            "first_observed_host", prior.source_observation.get("host")),
+                    })
                     loses_receipt = any(prior.reported_receipts.get(key) is not None
                                         and record.reported_receipts.get(key) is None for key in ("review", "completion"))
                     loses_binding = any(prior.byte_bindings.get(key) is True and record.byte_bindings.get(key) is None

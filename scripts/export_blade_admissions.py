@@ -117,11 +117,15 @@ class Limits:
 
 
 class Reader:
-    def __init__(self, root, limits):
+    def __init__(self, root, limits, reference_root=None):
         limits.validate()
         self.root = Path(root)
         need(self.root.is_absolute(), "absolute_root_required")
         self.root = Path(os.path.normpath(str(self.root)))
+        self.reference_root = Path(reference_root) if reference_root is not None else None
+        if self.reference_root is not None:
+            need(self.reference_root.is_absolute() and self.reference_root.name
+                 and ".." not in self.reference_root.parts, "invalid_reference_root")
         self.limits = limits
         self.coverage = dict.fromkeys(COVERAGE_KEYS, 0)
         self.errors = []
@@ -204,14 +208,20 @@ def scoped_fields(data, scope):
             "run_id": run_id(data.get("run_id")), "base_sha": sha(data.get("base"), 40)}
 
 
-def relative_admission_directory(value, root):
+def relative_admission_directory(value, root, reference_root=None):
     need(isinstance(value, str) and len(value) <= 4096 and "\x00" not in value, "invalid_run_directory")
     path = Path(value)
     need(".." not in path.parts, "run_directory_escape")
     if path.is_absolute():
-        try:
-            path = path.relative_to(root)
-        except ValueError:
+        for candidate in (root, reference_root):
+            if candidate is None:
+                continue
+            try:
+                path = path.relative_to(candidate)
+                break
+            except ValueError:
+                pass
+        else:
             raise SourceError("run_directory_escape") from None
     need(len(path.parts) == 2 and path.parts[0] == "admissions", "run_directory_escape")
     return "admissions/" + safe_name(path.parts[1])
@@ -219,7 +229,8 @@ def relative_admission_directory(value, root):
 
 def reservation(data, artifact, reader, scope):
     row = scoped_fields(data, scope)
-    row["admission_directory"] = relative_admission_directory(data.get("run_directory"), reader.root)
+    row["admission_directory"] = relative_admission_directory(
+        data.get("run_directory"), reader.root, reader.reference_root)
     row["comment_id"] = integer(data.get("comment_id"), "invalid_comment_id")
     for key in ("original_sha256", "effective_sha256"):
         row[key] = sha(data[key], 64) if data.get(key) is not None else None
@@ -337,14 +348,14 @@ def read_admission(reader, admissions_fd, name, scope, reservations):
         os.close(fd)
 
 
-def export_capture(root, repository, project, target_branch, limits=None):
+def export_capture(root, repository, project, target_branch, limits=None, *, reference_root=None):
     started = utc_now()
     token(repository, r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", "invalid_repository")
     integer(project, "invalid_project")
     token(target_branch, r"[A-Za-z0-9_./-]+", "invalid_branch", 256)
     scope = {"repository": repository, "project_number": project,
              "target_branch": target_branch, "dispatcher": "Super Board"}
-    reader = Reader(root, limits or Limits())
+    reader = Reader(root, limits or Limits(), reference_root)
     sessions, reservations = [], []
     unavailable = False
     root_fd = admissions_fd = None
@@ -405,6 +416,7 @@ def export_capture(root, repository, project, target_branch, limits=None):
     reader.coverage["incomplete_sessions"] = sum(row["execution"] == "unknown" for row in unique)
     return {"schema": SCHEMA, "metadata_only": True, "raw_content_exported": False,
             "host": socket.gethostname(), "scope": scope,
+            "reference_root_applied": reference_root is not None,
             "capture_started_at": started, "capture_finished_at": utc_now(),
             "health": "unavailable" if unavailable else "partial"
                 if reader.error_count or reader.truncated or reader.coverage["incomplete_sessions"] else "ok",
@@ -426,11 +438,13 @@ def main(argv=None):
         parser.add_argument("--repository", required=True)
         parser.add_argument("--project", required=True, type=int)
         parser.add_argument("--target-branch", required=True)
+        parser.add_argument("--reference-root")
         for key in asdict(Limits()):
             parser.add_argument("--" + key.replace("_", "-"), type=int, default=getattr(Limits(), key))
         args = parser.parse_args(argv)
         limits = Limits(**{key: getattr(args, key) for key in asdict(Limits())})
-        result = export_capture(args.state_root, args.repository, args.project, args.target_branch, limits)
+        result = export_capture(args.state_root, args.repository, args.project, args.target_branch, limits,
+                                reference_root=args.reference_root)
     except (SourceError, OSError, ValueError, TypeError, KeyError, RecursionError):
         result = {"schema": SCHEMA, "metadata_only": True, "raw_content_exported": False,
                   "health": "unavailable", "capture_finished_at": utc_now(),

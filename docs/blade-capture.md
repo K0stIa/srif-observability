@@ -8,8 +8,8 @@ SHA256 before each attempt. The host reports its own hostname and source scope;
 both must match the configured values before metadata is qualified.
 
 The wrapper is stdlib-only and has no dependency on the exporter as an imported
-Python module. The final reviewed exporter for this bridge is 20,541 bytes with
-SHA256 `eb4e9e2a90256184227b6ec737aa49d12c5a833318241cfcc8df2338696a79ed`.
+Python module. Pin the exact exporter bytes from the reviewed deployment.
+For collection after a host move, see [local capture](local-capture.md).
 
 ## Private configuration
 
@@ -32,7 +32,7 @@ is performed by this wrapper.
   "project_number": 2,
   "target_branch": "release-condidate",
   "exporter_path": "/home/operator/code/observability/scripts/export_blade_admissions.py",
-  "exporter_sha256": "eb4e9e2a90256184227b6ec737aa49d12c5a833318241cfcc8df2338696a79ed"
+  "exporter_sha256": "REPLACE_WITH_REVIEWED_EXPORTER_SHA256"
 }
 ```
 
